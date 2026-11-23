@@ -38,7 +38,7 @@ jobs:
         run: |
           set -e
           strings -a kpm-monitor.kpm | grep -q "kpm-monitor"
-          strings -a kpm-monitor.kpm | grep -q "version=4.6.2"
+          strings -a kpm-monitor.kpm | grep -q "version=4.6.3"
           aarch64-none-elf-nm kpm-monitor.kpm | grep -q "kpm_initcall"
           aarch64-none-elf-nm kpm-monitor.kpm | grep -q "bbw_install"
           echo "--- undefined symbols (resolved by KP at load) ---"
