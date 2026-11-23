@@ -1,5 +1,7 @@
-/* kpm-monitor v4.8.0 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+/* kpm-monitor v4.8.1 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
  *
+ * v4.8.1（2026-11-23）：fd_acc_sample 为未登记路径的私有 fd 动态建采样条目——
+ *   v4.8.0 只采样已登记 fd，抓不到 fd=126 这类目标。
  * v4.8.0（2026-11-23）：通用 READ 短读采样（type 26, BW_READ_SAMPLE）——
  *   对所有 len<=8 的 read 按 (pid,fd) 累加 64B 块，不依赖 fd 是否有路径，
  *   用于抓逐字节扫 /proc 或私有 fd 时读到的实际内容（判决点前的匹配串）。
@@ -246,14 +248,25 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
  * 上限 2048 条 = 128KB 连续 maps 原文；nofault 读取，不受 NUL 影响。 *
  * 注意：上限必须覆盖整个扫描周期，否则早期样本会被后续事件从 ring 挤出。 */
 static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
-                         char *out64, ulong_t *start, u32_t cap) {
+                         char *out64, ulong_t *start, u32_t cap, int create) {
     int ready = 0;
     if (!ubuf || len <= 0 || !nofault_read_p) return 0;
     bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
+    struct fd_path *slot = 0;
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
-        if (e->pid != pid || e->fd != fd) continue;
+        if (e->pid == pid && e->fd == fd) { slot = e; break; }
+        if (create && !slot && e->pid == 0) slot = e;   /* 记住空位，循环完没找到才用 */
+    }
+    if (!slot) { bw_lock_r(); return 0; }
+    if (slot->pid == 0) {   /* 新建：未登记路径的私有 fd（path 留空） */
+        slot->pid = pid; slot->fd = fd;
+        slot->reads = 0; slot->nsamp = 0; slot->acc_n = 0;
+        slot->path[0] = 0;
+    }
+    {
+        struct fd_path *e = slot;
         int space = 64 - (int)e->acc_n;
         int take = len < space ? len : space;
         if (take > 0 && nofault_read_p(e->acc + e->acc_n, ubuf, take) == 0)
@@ -265,7 +278,6 @@ static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
             e->acc_n = 0;
             ready = 1;
         }
-        break;
     }
     bw_lock_r();
     return ready;
@@ -500,7 +512,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
                     ulong_t start = 0;
                     if (fd_acc_sample(pid, fd, (const void *)sysarg(a, 1),
-                                      (int)sysarg(a, 2), s + 16, &start, 2048)) {
+                                      (int)sysarg(a, 2), s + 16, &start, 2048, 0)) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = (int)sysarg(a, 2);
                         *(ulong_t *)&s[8] = start;
@@ -519,7 +531,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
                     ulong_t start = 0;
                     if (fd_acc_sample(pid, fd, (const void *)sysarg(a, 1),
-                                      len, s + 16, &start, BW_READ_SAMPLE_CAP)) {
+                                      len, s + 16, &start, BW_READ_SAMPLE_CAP, 1)) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = len;
                         *(ulong_t *)&s[8] = start;
@@ -746,7 +758,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.8.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.8.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -763,12 +775,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.8.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.8.1-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.8.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.8.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
