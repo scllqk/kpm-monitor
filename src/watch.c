@@ -1,5 +1,7 @@
-/* kpm-monitor v4.9.2 — App syscall 监视器（无锁降载） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v4.9.3 — App syscall 监视器（bbw式无锁降载） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v4.9.3（2026-11-24）：回归 bbw 哲学——read 只处理关心的 fd(wanted标记，openat时按
+ *   路径决定)，不关心的 socket/so/apk fd 从第一次 read 就零锁 return；配合熔断。
  * v4.9.2（2026-11-24）：无锁快速路径——熔断 fd 的 read 零锁跳过(9万次/秒->0)，
  *   done 标志原子化。
  * v4.9.1（2026-11-24）：高频 read 降载——maps 采样熔断(采满2048后跳过)、
@@ -194,7 +196,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 #define FD_TABLE_N 1024
 #define FD_PATH_LEN 64
 struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
-                 u32_t done; int last_len;   /* v4.9.1 降载：采样熔断 + 读长度缓存 */
+                 u32_t done, wanted; int last_len;   /* v4.9.x 降载：熔断 + 关心标记 + 长度缓存 */
                  char path[FD_PATH_LEN]; char acc[64]; };
 static struct fd_path fd_table[FD_TABLE_N];
 
@@ -205,17 +207,20 @@ static unsigned int fd_hash(u32_t pid, int fd) {
  * 只读原子 load，不碰全局锁——逐字节扫 maps 的 9 万次/秒 read 全部走这里，
  * 锁操作从 9 万降到 0。pid/fd 与 fd_put/fd_del 的普通写并发读后果可接受
  * （最坏是多走一次锁路径或漏一次采样，采样早已满）。 */
-static inline int fd_sample_done(u32_t pid, int fd) {
+static inline int fd_skip_read(u32_t pid, int fd) {
     unsigned int h = fd_hash(pid, fd);
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if ((u32_t)__atomic_load_n(&e->pid, __ATOMIC_RELAXED) != pid) continue;
         if ((int)__atomic_load_n(&e->fd, __ATOMIC_RELAXED) != fd) continue;
+        /* 已登记且不关心 / 已采满 -> 跳过；未登记(fd_put尚未跑) -> 不跳过，走慢路径 */
+        if (!__atomic_load_n(&e->wanted, __ATOMIC_ACQUIRE)) return 1;
         return __atomic_load_n(&e->done, __ATOMIC_ACQUIRE);
     }
-    return 0;
+    return 0;   /* 未登记：交给慢路径 fd_note_read（它拿锁填路径） */
 }
 
+static int proc_sample_wanted(const char *p);   /* v4.9.3 前向声明 */
 static void fd_put(u32_t pid, int fd, const char *path) {
     if (!path || fd < 0) return;
     bw_lock_a();
@@ -226,6 +231,8 @@ static void fd_put(u32_t pid, int fd, const char *path) {
             e->pid = pid; e->fd = fd;
             e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
             __atomic_store_n(&e->done, 0, __ATOMIC_RELEASE);
+            /* v4.9.3: 只有值得采样的路径(read热路径才处理)，其余 fd 一律跳过 */
+            __atomic_store_n(&e->wanted, (u32_t)proc_sample_wanted(path), __ATOMIC_RELEASE);
             int k = 0;
             while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
             e->path[k] = 0;
@@ -595,7 +602,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
     }
     if (slot < 0) {
         /* v4.9.2 无锁快速返回：采样已熔断的 fd 零开销跳过 */
-        if (fd_sample_done(pid, fd)) return;
+        if (fd_skip_read(pid, fd)) return;
         /* 普通文件读取：fd->路径 + 请求长度（去重后 ×N） */
         u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
         if (uid_wanted(uid, BW_READ) || uid_wanted(uid, BW_READS)) {
@@ -967,7 +974,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.9.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.9.3 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -984,12 +991,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.9.2-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.9.3-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.9.2 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.9.3 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
