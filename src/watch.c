@@ -93,6 +93,18 @@ static long (*nofault_read_p)(void *, const void *, unsigned long) = 0;
 static ulong_t *jiffies_p = 0;
 static int comm_off = -1;
 static int compat_arm64 = 0;   /* 本次走 __arm64_sys_* 回退的符号数 */
+static int regs_mode = 0;      /* 4.19: __arm64_sys_* 是 pt_regs 包装，参数在 regs->regs[N] */
+
+/* 4.19 实测：__arm64_sys_openat 只有 1 个参数 (const struct pt_regs *)，
+ * 真实 syscall 参数在 regs->regs[0..5]；4.4 的 sys_openat 直接就是 4 参函数。
+ * a->arg1 在 4.19 上读到的是垃圾（实测 0x38）。arm64 pt_regs.regs[0] 偏移 0。 */
+static inline ulong_t sysarg(void *f, int n) {
+    if (regs_mode) {
+        ulong_t regs = ((hook_fargs8_t *)f)->arg0;
+        return *(ulong_t *)((char *)regs + n * 8);
+    }
+    return ((hook_fargs8_t *)f)->args[n];
+}
 
 /* 4.4: sys_*；4.19+: __arm64_sys_*。实测两台机完全互斥。
  * 注意：ents[] 里写的是 "sys_openat" 全名，拼回退串前必须剥掉 "sys_"，
@@ -312,7 +324,7 @@ static void on_openat(hook_fargs4_t *a, void *ud) {
     dbg_openat++;
     a->local.data1 = 0;   /* 框架不清 local 槽，每次入口必须显式清零 */
     char b[96];
-    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) {
+    if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) {
         dbg_copyfail++;
         return;
     }
@@ -347,7 +359,7 @@ static void on_openat_after(hook_fargs4_t *a, void *ud) {
 
 static void on_read(hook_fargs3_t *a, void *ud) {
     (void)ud;
-    int fd = (int)a->arg0;
+    int fd = (int)sysarg(a, 0);
     int slot = -1;
     for (int i = 0; i < 8; i++) {
         if (ch_fds[i].fd >= 0 && ch_fds[i].fd == fd) { slot = i; break; }
@@ -357,8 +369,8 @@ static void on_read(hook_fargs3_t *a, void *ud) {
     static int ndbg3 = 0;
     if (++ndbg3 <= 5) pr_info("[BBW] DBG3 read matched slot=%d fd=%d", slot, fd);
 
-    ulong_t count = a->arg2;
-    char *ubuf = (char *)a->arg1;
+    ulong_t count = sysarg(a, 2);
+    char *ubuf = (char *)sysarg(a, 1);
     if (!ubuf || !count || !copy_to_user_p) { a->skip_origin = 1; a->ret = 0; return; }
 
     ulong_t cursor = ch_fds[slot].cursor;
@@ -384,7 +396,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
 static void on_readlinkat(hook_fargs4_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_READLINKAT, b, 0);
 }
@@ -392,7 +404,7 @@ static void on_readlinkat(hook_fargs4_t *a, void *ud) {
 static void on_faccessat(hook_fargs3_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_FACCESSAT, b, 0);
 }
@@ -400,7 +412,7 @@ static void on_faccessat(hook_fargs3_t *a, void *ud) {
 static void on_fstatat(hook_fargs4_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_FSTATAT, b, 0);
 }
@@ -408,7 +420,7 @@ static void on_fstatat(hook_fargs4_t *a, void *ud) {
 static void on_execve(hook_fargs3_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (bbw_copy_path(b, (const void *)a->arg0, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)sysarg(a, 0), 95) <= 0) return;
     b[95] = 0;
     evt_put(BW_EXECVE, b, 0);
 }
@@ -417,19 +429,19 @@ static void on_socket(hook_fargs3_t *a, void *ud) {
     (void)ud;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)a->arg0;
-    *(int *)&d[4] = (int)a->arg1;
-    *(int *)&d[8] = (int)a->arg2;
+    *(int *)&d[0] = (int)sysarg(a, 0);
+    *(int *)&d[4] = (int)sysarg(a, 1);
+    *(int *)&d[8] = (int)sysarg(a, 2);
     evt_put(BW_SOCKET, d, 12);
 }
 
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    if (a->arg0 & CLONE_THREAD) return;   /* 线程级降噪 */
+    if (sysarg(a, 0) & CLONE_THREAD) return;   /* 线程级降噪 */
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(ulong_t *)&d[0] = a->arg0;
+    *(ulong_t *)&d[0] = sysarg(a, 0);
     evt_put(BW_CLONE_PROC, d, 8);
 }
 
@@ -437,8 +449,8 @@ static void on_ptrace(hook_fargs4_t *a, void *ud) {
     (void)ud;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)a->arg0;
-    *(int *)&d[4] = (int)a->arg1;
+    *(int *)&d[0] = (int)sysarg(a, 0);
+    *(int *)&d[4] = (int)sysarg(a, 1);
     evt_put(BW_PTRACE, d, 8);
 }
 
@@ -452,26 +464,26 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig) {
     evt_put(type, d, 12);
 }
 static void on_kill(hook_fargs2_t *a, void *ud) {
-    (void)ud; sig_evt(BW_KILL, (long)a->arg0, 0, a->arg1);
+    (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1));
 }
 static void on_tgkill(hook_fargs3_t *a, void *ud) {
-    (void)ud; sig_evt(BW_TGKILL, (long)a->arg0, (long)a->arg1, a->arg2);
+    (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2));
 }
 static void on_tkill(hook_fargs2_t *a, void *ud) {
-    (void)ud; sig_evt(BW_TKILL, (long)a->arg0, 0, a->arg1);
+    (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1));
 }
 static void on_exit_group(hook_fargs1_t *a, void *ud) {
     (void)ud;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)a->arg0;
+    *(int *)&d[0] = (int)sysarg(a, 0);
     evt_put(BW_EXIT_GROUP, d, 4);
 }
 static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) {
-    (void)ud; sig_evt(BW_SIGQUEUE, (long)a->arg0, 0, a->arg1);
+    (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1));
 }
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) {
-    (void)ud; sig_evt(BW_TGSIGQUEUE, (long)a->arg0, (long)a->arg1, a->arg2);
+    (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2));
 }
 
 /* ---------- 安装/卸载 ---------- */
@@ -531,10 +543,15 @@ void bbw_install(void) {
     derive_comm_off();
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
 
-    pr_info("[BBW] v4.4.5 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d jif=%d comm=%d arm64sys=%d",
+    /* 直接查符号判定 ABI：4.4 有 sys_openat → 直接参数；4.19 只有
+     * __arm64_sys_openat（pt_regs 包装）→ sysarg() 从 regs[N] 取参 */
+    regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
+
+    pr_info("[BBW] v4.4.6 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
-            nofault_read_p ? 1 : 0, jiffies_p ? 1 : 0, comm_off, compat_arm64);
+            nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
+            comm_off, compat_arm64);
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
@@ -556,7 +573,7 @@ void bbw_install(void) {
     }
     pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.4.5-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.4.6-init", 0);
 }
 
 void bbw_uninstall(void) {

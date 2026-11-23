@@ -47,6 +47,7 @@ char comm[16] | char data[24]
 
 ## 版本
 
+- 4.4.6（2026-11-23）：**4.19 参数 ABI 修正**——`__arm64_sys_*` 是 pt_regs 包装（1 参），真实 syscall 参数在 `regs->regs[0..5]`；此前按 `a->argN` 读到垃圾（文件名指针实测 0x38，strncpy 返回 -EFAULT）。所有 hook 改走 `sysarg()`：有 `sys_openat` 走直参，否则从 pt_regs 解包。
 - 4.4.5（2026-11-23）：4.19 上内核 `strncpy_from_user` 在 hook 上下文同样读不到用户指针（21396/21394 全失败），加 `copy_from_kernel_nofault`/`probe_kernel_read` 逐字节兜底并打印失败指针。
 - 4.4.4（2026-11-23）：修读取通道双内核根因——① `getuid/getpid` 必须用 `sys_` 全名解析（4.4 上只传裸名导致 NULL，uid 门槛拦掉通道）；② 4.19 上 KP 的 `compat_strncpy_from_user` 实测 34235/34222 次失败，改用内核导出的 `strncpy_from_user`（两台均有），失败才回退 KP helper。
 - 4.4.3（2026-11-23，诊断版）：ctl0 status 增加 `openat/copyfail/pathhit/magic/fdreg/readhit` 计数器，定位读取通道 0 字节问题。
