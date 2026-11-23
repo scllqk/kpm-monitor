@@ -1,0 +1,51 @@
+# bangbang-watch (bbw) KPM
+
+KernelPatch / APatch 内核态 syscall 监视器：15 个 syscall hook → 1024×64B 二进制环形缓冲 → 用户态经魔法路径读出。带 uid/pid + 线程名 comm 标签、×N 原位去重 + 128 次心跳、信号族（kill/tgkill/tkill/rt_sigqueueinfo/rt_tgsigqueueinfo）全覆盖。
+
+## 目录
+
+- `src/main.c` — KPM 入口（`KPM_INIT` / `KPM_CTL0` / `KPM_EXIT`）
+- `src/watch.c` — hook、环形缓冲、读取通道
+- `KernelPatch/` — 编译所需头文件快照（1.4MB，**不要改**）
+- `.github/workflows/build-kpm.yml` — GitHub Actions 构建
+
+## 编译
+
+正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `bbw.kpm` 作为 artifact 上传；tag 同时发 Release。
+
+本地兜底（需自备 aarch64-none-elf 交叉链）：
+
+```bash
+make TARGET_COMPILE=aarch64-none-elf- KP_DIR=./KernelPatch
+```
+
+## 加载
+
+- KPatch-Next：`kpatch kpm load /data/local/tmp/bbw.kpm`
+- APatch 管理器：内核模块 → 加载
+- 重启后需重新加载（或确认开机自启）
+
+## 读取事件
+
+```bash
+adb shell 'touch /data/local/tmp/.bbwdump; cat /data/local/tmp/.bbwdump > /sdcard/Download/bbw.bin'
+adb pull /sdcard/Download/bbw.bin .
+```
+
+内核侧只认绝对路径 `/data/local/tmp/.bbwdump`，且仅 uid 0/1000/2000 可 drain。每条事件定长 64B（小端）：
+
+```
+u64 ts(jiffies) | u32 uid | u32 pid | u32 seq | u16 type | u16 n
+char comm[16] | char data[24]
+```
+
+`dmesg | grep '\[BBW\]'` 可看 hook 解析/安装状态、seq/head/drops/comm_off。
+
+## 跨内核符号兼容
+
+4.4 内核导出 `sys_openat`，4.19+ 导出 `__arm64_sys_openat`，两者互斥。`resolve_sys()` 先查 `sys_*`，miss 再查 `__arm64_sys_*`；init 日志里的 `arm64sys=N` 是本次走回退的符号数。`__arch_copy_to_user` / `jiffies` / `init_task` 两台机器都在。
+
+## 版本
+
+- 4.4.0（2026-11-23）：`sys_*` ↔ `__arm64_sys_*` 自动回退；dedup 加 seq 校验 + 全临界区锁（修环形覆盖吞事件 / 撕裂槽越界写）；路径过滤恢复子串语义；字符串 hash 按 NUL 终止（修栈垃圾致去重失效及 `"v4-init"` 越界读）；fd 哨兵改 -1；nargs 按真实签名；ctl0 输出清理。
+- 4.3.0：二进制环形缓冲 + comm 标签 + 魔法路径读取通道（基线）。

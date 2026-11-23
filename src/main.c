@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * Copyright (C) 2023 bmax121. All Rights Reserved.
+ */
+
+#include <common.h>
+#include <compiler.h>
+#include <kpmodule.h>
+#include <kputils.h>
+#include <linux/printk.h>
+#include <linux/string.h>
+
+#include "watch.h"
+
+KPM_NAME("bangbang-watch");
+KPM_VERSION("4.4.0");
+KPM_LICENSE("GPL v2");
+KPM_AUTHOR("proj");
+KPM_DESCRIPTION("syscall monitor v4: binary ring + comm tags + magic-path drain");
+
+static long kpm_init(const char *args, const char *event,
+                     void *__user reserved) {
+    pr_info("bbw v4.4 init");
+    bbw_install();
+    return 0;
+}
+static long kpm_ctl0(const char *args, char *__user out_msg, int outlen) {
+    char buf[64];
+    buf[0] = 0;
+    if (args && *args) bbw_ctl(args, buf, sizeof(buf));
+    else { buf[0] = 'o'; buf[1] = 'k'; buf[2] = 0; }
+    compat_copy_to_user(out_msg, buf, kf_strlen(buf) + 1);
+    return 0;
+}
+static long kpm_exit(void *__user reserved) {
+    pr_info("bbw exit");
+    bbw_uninstall();
+    return 0;
+}
+KPM_INIT(kpm_init);
+KPM_CTL0(kpm_ctl0);
+KPM_EXIT(kpm_exit);
