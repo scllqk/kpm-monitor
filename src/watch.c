@@ -1,4 +1,8 @@
-/* kpm-monitor v4.6.4 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+/* kpm-monitor v4.7.0 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+ *
+ * v4.7.0（2026-11-23）：KILL_SITE 事件（type 26）——自杀信号 hook 附带记录
+ *   发起调用的用户态 PC（current_pt_regs()->pc）+ 信号 + 目标 pid/tid。
+ *   纯监视、不拦截不改参。so 名/文件偏移由解码器结合同刻 maps 换算。
  *
  * 阶段1 扩展（2026-11-23）：
  *   - 事件 64B→128B（data 88B，路径不再 23 字符截断），ring 1024→4096
@@ -26,6 +30,8 @@
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <asm/current.h>
+#include <asm/ptrace.h>
+#include <linux/ptrace.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <syscall.h>
@@ -41,10 +47,12 @@ enum {
     BW_SOCKET, BW_CLONE_PROC, BW_PTRACE, BW_KILL, BW_TGKILL, BW_TKILL,
     BW_EXIT_GROUP, BW_SIGQUEUE, BW_TGSIGQUEUE, BW_LIFECYCLE, BW_READCH,
     BW_CLOSE = 17, BW_EXIT, BW_CONNECT, BW_SENDTO, BW_GETDENTS, BW_STATX,
-    BW_READ, BW_OPENAT2, BW_READS = 25
+    BW_READ, BW_OPENAT2, BW_READS = 25, BW_KILL_SITE = 26
 };
+/* 信号/退出类 + KILL_SITE：这些豁免 uid 门控（凶手可能是 root/其他进程） */
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
+#define BW_KILL_SITE_T 26
 
 /* ---------- 事件与环形缓冲 ---------- */
 #define EVT_SZ   128
@@ -307,7 +315,8 @@ static u32_t hash_data(const char *d, int len, int nul_term) {
  * 设了 target 时只记目标 uid + 信号/退出类（保留"谁杀的"证据） */
 static int uid_wanted(u32_t uid, u16_t type) {
     int sig_or_exit = (type >= BW_SIG_FIRST && type <= BW_SIG_LAST) ||
-                      type == BW_EXIT_GROUP || type == BW_EXIT || type == BW_LIFECYCLE;
+                      type == BW_EXIT_GROUP || type == BW_EXIT ||
+                      type == BW_LIFECYCLE || type == BW_KILL_SITE_T;
     if (target_uid) return (uid == target_uid) || sig_or_exit;
     switch (type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
@@ -619,6 +628,23 @@ static void on_ptrace(hook_fargs4_t *a, void *ud) {
     *(int *)&d[4] = (int)sysarg(a, 1);
     evt_put(BW_PTRACE, d, 8);
 }
+/* 发起自杀 syscall 的用户态 PC：KP 的 current_pt_regs() 跨内核适配
+ * （_task_pt_reg 从内核栈算 pt_regs，与 hook 是直参还是 pt_regs 包装无关），
+ * pc 在 pt_regs 里是 UAPI 布局固定成员，两台机都准。 */
+static inline ulong_t caller_pc(void) {
+    struct pt_regs *r = current_pt_regs();
+    return r ? (ulong_t)r->pc : 0;
+}
+/* KILL_SITE: pc(u64) | sig(u32) | target_pid(i32) | target_tid(i32) */
+static void kill_site_evt(ulong_t sig, long pid, long tid) {
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(ulong_t *)&d[0] = caller_pc();
+    *(u32_t *)&d[8] = (u32_t)sig;
+    *(int *)&d[12] = (int)pid;
+    *(int *)&d[16] = (int)tid;
+    evt_put(BW_KILL_SITE, d, 24);
+}
 static void sig_evt(u16_t type, long pid, long tid, ulong_t sig) {
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
@@ -626,6 +652,8 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig) {
     *(int *)&d[4] = (int)tid;
     *(int *)&d[8] = (int)sig;
     evt_put(type, d, 12);
+    if (type >= BW_SIG_FIRST && type <= BW_SIG_LAST)
+        kill_site_evt(sig, pid, tid);
 }
 static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1)); }
 static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2)); }
@@ -635,6 +663,7 @@ static void on_exit_group(hook_fargs1_t *a, void *ud) {
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);
     evt_put(BW_EXIT_GROUP, d, 4);
+    kill_site_evt(0, sysarg(a, 0), 0);  /* exit_group 自杀：sig=0 标识 */
 }
 static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1)); }
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2)); }
@@ -717,7 +746,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.6.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.7.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -734,12 +763,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.6.4-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.7.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.6.4 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.7.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }

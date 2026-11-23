@@ -42,6 +42,10 @@ adb pull /sdcard/Download/events.bin .
 python3 tools/kpmmon_show.py events.bin all 10196
 python3 tools/kpmmon_show.py events.bin trace        # 崩溃/退出前 30 个节点
 python3 tools/kpmmon_show.py events.bin trace 10196 30 CLOSE
+
+# 定位 so 里的自杀指令：先存崩溃时刻的 maps（tombstone 的 "memory map" 段
+# 或崩溃前 /proc/<pid>/maps），再用 --maps 把 KILL_SITE 的 pc 换成 so+偏移
+python3 tools/kpmmon_show.py events.bin sig 10196 --maps crash_maps.txt
 ```
 
 内核侧只认绝对路径 `/data/local/tmp/.kpmmondump`，且仅 uid 0/1000/2000 可 drain。v4.5+ 每条事件定长 128B（小端，旧版 64B 由解码器自动识别）：
@@ -76,6 +80,7 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 ## 版本
 
+- 4.7.0（2026-11-23）：**KILL_SITE 事件（type 26）**——自杀 syscall（kill/tgkill/tkill/rt_sigqueueinfo/rt_tgsigqueueinfo/exit_group）附带记录发起调用的用户态 PC（`current_pt_regs()->pc`，跨 4.4/4.19）+ 信号 + 目标 pid/tid；纯监视、不拦截。解码器 `--maps <崩溃时刻maps>` 把 pc 换算成 so 名 + 文件内偏移（`pc - 映射基址 + 段偏移`）。用于定位"so 里哪条指令杀了 app"。
 - 4.6.4（2026-11-23）：采样上限 640→2048 条（128KB）；640 条时样本在扫描早期就发完、被后续事件挤出 ring，dump 里一条都看不到。
 - 4.6.3（2026-11-23）：maps 连续采样上限 64 条→640 条（4KB→40KB），覆盖 App 自身 so 所在的 maps 后半段。
 - 4.6.2（2026-11-23）：`MAPS_SAMPLE` 改为连续 64B 块（原来每次只读 1 字节、24B 样本里只有首字节有效），每条带 maps 偏移，上限 64 条 = 4KB 原文。
