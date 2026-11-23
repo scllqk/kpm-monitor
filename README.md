@@ -28,18 +28,25 @@ make TARGET_COMPILE=aarch64-none-elf- KP_DIR=./KernelPatch
 ## 读取事件
 
 ```bash
+K=/data/adb/modules/KPatch-Next/bin/kpatch
+$K kpm ctl0 bangbang-watch clear            # 清空 ring
+$K kpm ctl0 bangbang-watch uid=10196        # 只记目标 uid（信号/退出类豁免）
 adb shell 'touch /data/local/tmp/.bbwdump; cat /data/local/tmp/.bbwdump > /sdcard/Download/bbw.bin'
 adb pull /sdcard/Download/bbw.bin .
+python3 tools/bbw_show.py bbw.bin all 10196
+python3 tools/bbw_show.py bbw.bin trace '' 30 CLOSE   # 任意事件往前倒 30 条
 ```
 
-内核侧只认绝对路径 `/data/local/tmp/.bbwdump`，且仅 uid 0/1000/2000 可 drain。每条事件定长 64B（小端）：
+内核侧只认绝对路径 `/data/local/tmp/.bbwdump`，且仅 uid 0/1000/2000 可 drain。v4.5+ 每条事件定长 128B（小端，旧版 64B 由解码器自动识别）：
 
 ```
 u64 ts(jiffies) | u32 uid | u32 pid | u32 seq | u16 type | u16 n
-char comm[16] | char data[24]
+char comm[16] | char data[88]
 ```
 
-`dmesg | grep '\[BBW\]'` 可看 hook 解析/安装状态、seq/head/drops/comm_off。
+ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表只记模块加载后 openat 打开的 fd，之前已打开的老 fd 路径为空。`trace` 模式可把任意事件（退出/信号/CLOSE/CONNECT/路径子串/seq）设为目标，打印它前面的 N 个节点。
+
+`dmesg | grep '\[BBW\]'` 可看 hook 解析/安装状态、seq/head/drops/comm_off、`status`/`diag`。
 
 ## 跨内核符号兼容
 
