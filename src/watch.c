@@ -1,5 +1,7 @@
-/* kpm-monitor v4.9.1 — App syscall 监视器（降载版） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v4.9.2 — App syscall 监视器（无锁降载） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v4.9.2（2026-11-24）：无锁快速路径——熔断 fd 的 read 零锁跳过(9万次/秒->0)，
+ *   done 标志原子化。
  * v4.9.1（2026-11-24）：高频 read 降载——maps 采样熔断(采满2048后跳过)、
  *   READ 事件节流(首次/长度变化/每256次)、last_len 缓存，锁操作降 2/3。
  * v4.9.0（2026-11-23）：PROC_READ(27)/DIRENT(28)/PTRACE_RET(29) 内容级侦察——
@@ -199,6 +201,21 @@ static struct fd_path fd_table[FD_TABLE_N];
 static unsigned int fd_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (FD_TABLE_N - 1);
 }
+/* v4.9.2 无锁快速路径：采样熔断的 fd 直接跳过整个 on_read 采样链。
+ * 只读原子 load，不碰全局锁——逐字节扫 maps 的 9 万次/秒 read 全部走这里，
+ * 锁操作从 9 万降到 0。pid/fd 与 fd_put/fd_del 的普通写并发读后果可接受
+ * （最坏是多走一次锁路径或漏一次采样，采样早已满）。 */
+static inline int fd_sample_done(u32_t pid, int fd) {
+    unsigned int h = fd_hash(pid, fd);
+    for (int i = 0; i < 8; i++) {
+        struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
+        if ((u32_t)__atomic_load_n(&e->pid, __ATOMIC_RELAXED) != pid) continue;
+        if ((int)__atomic_load_n(&e->fd, __ATOMIC_RELAXED) != fd) continue;
+        return __atomic_load_n(&e->done, __ATOMIC_ACQUIRE);
+    }
+    return 0;
+}
+
 static void fd_put(u32_t pid, int fd, const char *path) {
     if (!path || fd < 0) return;
     bw_lock_a();
@@ -207,7 +224,8 @@ static void fd_put(u32_t pid, int fd, const char *path) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == 0 || (e->pid == pid && e->fd == fd)) {
             e->pid = pid; e->fd = fd;
-            e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->done = 0; e->last_len = -1;
+            e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
+            __atomic_store_n(&e->done, 0, __ATOMIC_RELEASE);
             int k = 0;
             while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
             e->path[k] = 0;
@@ -280,7 +298,7 @@ static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
             e->nsamp++;
             e->acc_n = 0;
             ready = 1;
-            if (e->nsamp >= cap) e->done = 1;   /* v4.9.1 熔断：采满后不再累加 */
+            if (e->nsamp >= cap) __atomic_store_n(&e->done, 1, __ATOMIC_RELEASE);
         }
         break;
     }
@@ -576,6 +594,8 @@ static void on_read(hook_fargs3_t *a, void *ud) {
         if (ch_fds[i].fd >= 0 && ch_fds[i].fd == fd) { slot = i; break; }
     }
     if (slot < 0) {
+        /* v4.9.2 无锁快速返回：采样已熔断的 fd 零开销跳过 */
+        if (fd_sample_done(pid, fd)) return;
         /* 普通文件读取：fd->路径 + 请求长度（去重后 ×N） */
         u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
         if (uid_wanted(uid, BW_READ) || uid_wanted(uid, BW_READS)) {
@@ -947,7 +967,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.9.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.9.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -964,12 +984,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.9.1-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.9.2-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.9.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.9.2 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
