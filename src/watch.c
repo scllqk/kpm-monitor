@@ -1,8 +1,11 @@
-/* kpm-monitor v4.8.2 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+/* kpm-monitor v4.9.0 — App syscall 监视器 syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v4.9.0（2026-11-23）：PROC_READ(27)/DIRENT(28)/PTRACE_RET(29) 内容级侦察——
+ *   read after 采样 /proc/self/status(TracerPid)、net/tcp(端口)、task(线程名)；
+ *   getdents64 after 采样目录项名；ptrace 解码 request+ret(TRACEME 反调试)。
  * v4.8.2（2026-11-23）：独立采样表 rs_table——v4.8.1 依赖 fd_table（容量 1024）
  *   建条目，但 fdreg 实测 11215 远超容量、8 槽探测全满，私有 fd（fd=130）建不成
- *   条目 → type 26 零触发。本版按 (pid,fd) 独立累加，与路径登记彻底解耦。
+ *   条目 -> type 26 零触发。本版按 (pid,fd) 独立累加，与路径登记彻底解耦。
  * v4.8.1（2026-11-23）：fd_acc_sample 为未登记路径的私有 fd 动态建采样条目。
  * v4.8.0（2026-11-23）：通用 READ 短读采样（type 26, BW_READ_SAMPLE）——
  *   对所有 len<=8 的 read 按 (pid,fd) 累加 64B 块，不依赖 fd 是否有路径，
@@ -10,10 +13,10 @@
  *   独立于 MAPS_SAMPLE 的 2048 上限，本类型 cap 512 条。
  *
  * 阶段1 扩展（2026-11-23）：
- *   - 事件 64B→128B（data 88B，路径不再 23 字符截断），ring 1024→4096
+ *   - 事件 64B->128B（data 88B，路径不再 23 字符截断），ring 1024->4096
  *   - CTL0: clear 清空 ring；uid=NNNN 只记目标 uid（信号/退出类豁免）
  *   - 新增 hook: close / exit / statx / connect / sendto / getdents64 / read(记录)
- *   - fd→路径表：openat 成功后登记 (pid,fd)→路径，read/close 带出路径
+ *   - fd->路径表：openat 成功后登记 (pid,fd)->路径，read/close 带出路径
  *
  * 跨内核纪律（4.4.302 / 4.19.325 实测）：
  *   - 4.4 导出 sys_*；4.19 导出 __arm64_sys_*，resolve_sys() 自动回退
@@ -50,9 +53,11 @@ enum {
     BW_SOCKET, BW_CLONE_PROC, BW_PTRACE, BW_KILL, BW_TGKILL, BW_TKILL,
     BW_EXIT_GROUP, BW_SIGQUEUE, BW_TGSIGQUEUE, BW_LIFECYCLE, BW_READCH,
     BW_CLOSE = 17, BW_EXIT, BW_CONNECT, BW_SENDTO, BW_GETDENTS, BW_STATX,
-    BW_READ, BW_OPENAT2, BW_READS = 25, BW_READ_SAMPLE = 26
+    BW_READ, BW_OPENAT2, BW_READS = 25, BW_READ_SAMPLE = 26,
+    BW_PROC_READ = 27, BW_DIRENT = 28, BW_PTRACE_RET = 29
 };
 #define BW_READ_SAMPLE_CAP 512
+#define BW_PROC_SAMPLE_CAP 512
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
 
@@ -181,7 +186,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
     return compat_strncpy_from_user(dst, (const char __user *)src, n);
 }
 
-/* ---------- fd → 路径表（pid+fd 哈希） ---------- */
+/* ---------- fd -> 路径表（pid+fd 哈希） ---------- */
 #define FD_TABLE_N 1024
 #define FD_PATH_LEN 64
 struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
@@ -293,8 +298,8 @@ static void fd_table_clear(void) {
 }
 
 /* ---------- v4.8.2 独立短读采样表 ----------
- * 与 fd→路径表解耦：fd_table 在大量 openat 后（实测 fdreg=11215 > 容量 1024）
- * 8 槽线性探测全满，未登记的私有 fd（如 zgcbank fd=130）无法建条目 →
+ * 与 fd->路径表解耦：fd_table 在大量 openat 后（实测 fdreg=11215 > 容量 1024）
+ * 8 槽线性探测全满，未登记的私有 fd（如 zgcbank fd=130）无法建条目 ->
  * 采样永远不发。本表只按 (pid,fd) 累加字节，不依赖路径登记。
  * before hook 读 buf：逐字节 read 复用同一用户缓冲时，第 N 次读到的正是
  * 第 N-1 次写入的字节，64 次累加成连续 64B（MAPS_SAMPLE 已验证此机理）。 */
@@ -376,7 +381,7 @@ static int uid_wanted(u32_t uid, u16_t type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
     case BW_SOCKET: case BW_CONNECT: case BW_SENDTO: case BW_GETDENTS:
     case BW_STATX: case BW_READ: case BW_READS: case BW_CLOSE: case BW_OPENAT2:
-    case BW_READ_SAMPLE:
+    case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT:
         return uid > 10000;
     default:
         return 1;
@@ -473,6 +478,38 @@ static int path_interesting(const char *p) {
     return 0;
 }
 
+/* 值得采样内容的 /proc 文件：反调试/反注入判决输入。
+ * status->TracerPid/Dumpable, net/tcp->port, task/tid/comm->thread-name,
+ * modules/maps/pagemap/mountinfo->injection traces. Whitelist only, avoid flood. */
+static int proc_sample_wanted(const char *p) {
+    static const char *wl[] = {
+        "/proc/self/status", "/proc/thread-self/status", "/proc/self/task/",
+        "/proc/self/stat", "/proc/self/comm", "/proc/self/cmdline",
+        "/proc/net/tcp", "/proc/net/tcp6", "/proc/self/modules",
+        "/proc/self/mountinfo", "/proc/self/pagemap", "/proc/self/maps"
+    };
+    for (unsigned int i = 0; i < sizeof(wl)/sizeof(wl[0]); i++) {
+        const char *a = wl[i];
+        int k = 0;
+        while (a[k] && p[k] == a[k]) k++;
+        if (a[k] == 0) return 1;   /* p 以 a 开头 */
+    }
+    return 0;
+}
+/* ptrace request 码解码（Android/bionic 常见值） */
+static const char *ptrace_req_name(long r) {
+    switch (r) {
+    case 0: return "TRACEME"; case 1: return "PEEKTEXT"; case 2: return "PEEKDATA";
+    case 3: return "PEEKUSR"; case 4: return "POKETEXT"; case 5: return "POKEDATA";
+    case 6: return "POKEUSR"; case 7: return "CONT"; case 8: return "KILL";
+    case 9: return "SINGLESTEP"; case 12: return "ATTACH"; case 13: return "DETACH";
+    case 14: return "GETREGS"; case 15: return "SETREGS"; case 16: return "GETFPREGS";
+    case 17: return "SETFPREGS"; case 19: return "GETSIGINFO"; case 20: return "SETSIGINFO";
+    case 24: return "GETREGSET"; case 25: return "SETREGSET"; case 32: return "SETOPTIONS";
+    default: return "?";
+    }
+}
+
 /* ---------- 读取通道 ---------- */
 #define BW_DUMP_PATH "/data/local/tmp/.kpmmondump"
 struct ch_fd { int fd; ulong_t cursor; };
@@ -491,7 +528,7 @@ static void on_openat(hook_fargs4_t *a, void *ud) {
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) { dbg_copyfail++; return; }
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_OPENAT, b, 0);
-    /* 路径打包进 local.data2..data7（48B）给 after hook 登记 fd→path */
+    /* 路径打包进 local.data2..data7（48B）给 after hook 登记 fd->path */
     {
         char *p = (char *)&a->local.data2;
         for (int i = 0; i < 48; i++) p[i] = 0;
@@ -523,6 +560,7 @@ static void on_openat_after(hook_fargs4_t *a, void *ud) {
 
 static void on_read(hook_fargs3_t *a, void *ud) {
     (void)ud;
+    a->local.data0 = 0;   /* PROC_READ after 采样标志，before 无条件清零 */
     int fd = (int)sysarg(a, 0);
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int slot = -1;
@@ -530,7 +568,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
         if (ch_fds[i].fd >= 0 && ch_fds[i].fd == fd) { slot = i; break; }
     }
     if (slot < 0) {
-        /* 普通文件读取：fd→路径 + 请求长度（去重后 ×N） */
+        /* 普通文件读取：fd->路径 + 请求长度（去重后 ×N） */
         u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
         if (uid_wanted(uid, BW_READ) || uid_wanted(uid, BW_READS)) {
             char path[FD_PATH_LEN];
@@ -585,6 +623,16 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                     }
                 }
             }
+            /* v5.0 PROC_READ: 白名单 /proc 文件（status/net/tcp/task 等）在 after 采样
+             * 读到的真实内容。maps 已有滞后采样，走上面 type25，这里排除。 */
+            if (!maps_match && proc_sample_wanted(path)) {
+                a->local.data0 = (ulong_t)sysarg(a, 1);  /* buf 指针 */
+                a->local.data1 = (ulong_t)fd;            /* fd */
+                /* path 拷进 local.data2..7 (48B) 给 after 带出 */
+                char *pp = (char *)&a->local.data2;
+                for (int i = 0; i < 48; i++) pp[i] = 0;
+                for (int i = 0; i < 47 && path[i]; i++) pp[i] = path[i];
+            }
         }
         return;
     }
@@ -608,6 +656,31 @@ static void on_read(hook_fargs3_t *a, void *ud) {
     *(int *)&info[0] = fd;
     *(int *)&info[4] = (int)(copied / EVT_SZ);
     evt_put(BW_READCH, info, 8);
+}
+
+/* v5.0 PROC_READ after: read 返回后采样用户缓冲真实内容。
+ * before 已把 buf/fd/path 存进 local；after 里 ret = 实际读取字节数。
+ * 逐字节读 /proc/self/status 等时，每次 ret=1 且 buf[0] 是本次写入的真实字节，
+ * 累加 64 次成连续 64B（TracerPid 行 / 端口行 / 线程名都这样逐字节读出）。 */
+static void on_read_after(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    if (!a->local.data0) return;              /* before 未标记，跳过 */
+    long n = (long)a->ret;
+    if (n <= 0 || !nofault_read_p) return;
+    u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
+    int fd = (int)a->local.data1;
+    ulong_t off = 0;  /* sample sequence no. */
+    char s[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
+    if (rs_sample(pid, fd, (const void *)a->local.data0,
+                  (int)n, s + 24, &off, BW_PROC_SAMPLE_CAP)) {
+        *(int *)&s[0] = fd;
+        *(int *)&s[4] = (int)n;
+        *(ulong_t *)&s[8] = off;
+        const char *pp = (const char *)&a->local.data2;  /* path 前 7 字符 */
+        for (int i = 0; i < 7 && pp[i]; i++) s[16 + i] = pp[i];
+        evt_put(BW_PROC_READ, s, PAYLOAD);
+    }
 }
 
 static void on_close(hook_fargs1_t *a, void *ud) {
@@ -660,6 +733,39 @@ static void on_getdents(hook_fargs3_t *a, void *ud) {
     *(int *)&d[0] = (int)sysarg(a, 0);
     *(int *)&d[4] = (int)sysarg(a, 2);
     evt_put(BW_GETDENTS, d, 8);
+    a->local.data0 = (ulong_t)sysarg(a, 1);   /* dirent buf，after 用 */
+    a->local.data1 = (ulong_t)sysarg(a, 0);   /* fd */
+}
+/* getdents64 after: 解析用户 dirent 缓冲的 d_name，采样目录项名。
+ * linux_dirent64 布局: d_ino(8) d_off(8) d_reclen(2) d_type(1) d_name[]。
+ * 壳枚举 /proc/self/task、/proc/self/fd 找 frida 线程名/注入器 fd 走这里。 */
+static void on_getdents_after(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    long n = (long)a->ret;
+    if (n <= 0 || !a->local.data0 || !nofault_read_p) return;
+    u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
+    int fd = (int)a->local.data1;
+    u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
+    if (!uid_wanted(uid, BW_DIRENT)) return;
+    char *buf = (char *)a->local.data0;
+    long pos = 0;
+    while (pos + 19 <= n) {
+        unsigned short reclen = 0;
+        if (nofault_read_p(&reclen, buf + pos + 16, 2) != 0) break;
+        if (reclen < 19 || pos + reclen > n) break;
+        char name[32];
+        for (int i = 0; i < 31; i++) name[i] = 0;
+        nofault_read_p(name, buf + pos + 19, 31);  /* d_name */
+        if (name[0]) {
+            char d[PAYLOAD];
+            for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+            *(int *)&d[0] = fd;
+            *(int *)&d[4] = (int)pid;
+            for (int i = 0; i < 40 && name[i]; i++) d[8 + i] = name[i];
+            evt_put(BW_DIRENT, d, PAYLOAD);
+        }
+        pos += reclen;
+    }
 }
 static void on_readlinkat(hook_fargs4_t *a, void *ud) {
     (void)ud; char b[96];
@@ -701,9 +807,31 @@ static void on_clone(hook_fargs5_t *a, void *ud) {
 static void on_ptrace(hook_fargs4_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)sysarg(a, 0);
-    *(int *)&d[4] = (int)sysarg(a, 1);
-    evt_put(BW_PTRACE, d, 8);
+    long req = (long)sysarg(a, 0), tpid = (long)sysarg(a, 1);
+    *(int *)&d[0] = (int)req;
+    *(int *)&d[4] = (int)tpid;
+    /* d[8..] 放 "REQ=name" 标签 */
+    const char *nm = ptrace_req_name(req);
+    int k = 8;
+    const char *tag = "REQ=";
+    for (int i = 0; tag[i] && k < PAYLOAD-1; i++) d[k++] = tag[i];
+    for (int i = 0; nm[i] && k < PAYLOAD-1; i++) d[k++] = nm[i];
+    d[k] = 0;
+    evt_put(BW_PTRACE, d, PAYLOAD);
+    a->local.data0 = (ulong_t)req;    /* after 用 */
+}
+/* ptrace after: ret=-1 且 TRACEME = 进程内反调试自检命中 */
+static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)a->local.data0;    /* request */
+    *(long *)&d[4] = (long)a->ret;          /* 返回值 */
+    const char *nm = ptrace_req_name((long)a->local.data0);
+    int k = 12;
+    for (int i = 0; nm[i] && k < PAYLOAD-1; i++) d[k++] = nm[i];
+    d[k] = 0;
+    evt_put(BW_PTRACE_RET, d, PAYLOAD);
 }
 static void sig_evt(u16_t type, long pid, long tid, ulong_t sig) {
     char d[PAYLOAD];
@@ -729,20 +857,20 @@ static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW
 struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; };
 static struct hook_ent ents[] = {
     {"sys_openat", 4, on_openat, on_openat_after, 0, 0},
-    {"sys_read", 3, on_read, 0, 0, 0},
+    {"sys_read", 3, on_read, on_read_after, 0, 0},
     {"sys_close", 1, on_close, 0, 0, 0},
     {"sys_exit", 1, on_exit, 0, 0, 0},
     {"sys_statx", 5, on_statx, 0, 0, 0},
     {"sys_connect", 3, on_connect, 0, 0, 0},
     {"sys_sendto", 6, on_sendto, 0, 0, 0},
-    {"sys_getdents64", 3, on_getdents, 0, 0, 0},
+    {"sys_getdents64", 3, on_getdents, on_getdents_after, 0, 0},
     {"sys_readlinkat", 4, on_readlinkat, 0, 0},
     {"sys_faccessat", 3, on_faccessat, 0, 0},
     {"sys_newfstatat", 4, on_fstatat, 0, 0},
     {"sys_execve", 3, on_execve, 0, 0},
     {"sys_socket", 3, on_socket, 0, 0},
     {"sys_clone", 5, on_clone, 0, 0},
-    {"sys_ptrace", 4, on_ptrace, 0, 0},
+    {"sys_ptrace", 4, on_ptrace, on_ptrace_after, 0, 0},
     {"sys_kill", 2, on_kill, 0, 0},
     {"sys_tgkill", 3, on_tgkill, 0, 0},
     {"sys_tkill", 2, on_tkill, 0, 0},
@@ -804,7 +932,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.8.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.9.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -821,12 +949,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.8.2-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.9.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.8.2 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.9.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }

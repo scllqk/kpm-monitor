@@ -4,7 +4,9 @@
   python3 kpmmon_show.py events.bin [sig|path|all|trace] [uid] [trace_count]
   sig   - 信号/退出类（谁杀的，别加 uid）
   path  - 路径/文件类（App 在扫什么）
-  read  - 采样块按 (pid,fd) 拼成可读串（App 实际读到了什么内容）
+  read  - MAPS_SAMPLE/READ_SAMPLE 按(pid,fd)拼成可读串
+  proc  - PROC_READ/DIRENT/PTRACE_RET 内容级侦察：拼接 /proc 读取内容、
+          标注 needle、列出线程名枚举和 TRACEME 反调试自检
   all   - 全部事件
   trace - 崩溃面包屑：目标事件前 N 个节点（N 默认为 30，第4参数可调）
           第5参数可指定目标，不填=退出/信号类；可填：
@@ -20,10 +22,15 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      12:"EXIT_GROUP", 13:"SIGQUEUE", 14:"TGSIGQUEUE", 15:"LIFECYCLE",
      16:"READCH", 17:"CLOSE", 18:"EXIT", 19:"CONNECT", 20:"SENDTO",
      21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
-     26:"READ_SAMPLE"}
+     26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
+# 检测对抗 needle 字典：命中即标注（注入器特征 / 反调试字段 / 目标自定义串）
+NEEDLES = ["TracerPid", "tracerpid", "gum-js-loop", "gmain", "gdbus", "pool-frida",
+           "frida:rpc", "frida", "gum", "magisk", "apatch", "zygisk", "xposed",
+           "lsposed", "riru", "substrate", "/data/adb", "scllqk", "libdatajar",
+           "libSdkH", "inject", "ptrace", "27042", "6982"]
 
 def decode_value(typ, d):
     if typ in PATHTYPES | {15}:
@@ -38,6 +45,22 @@ def decode_value(typ, d):
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
         tag = "maps_off" if typ == 25 else "read_seq"
         return f"fd={fd} len={ln} {tag}={start} hex={raw.hex()} ascii={sample}"
+    if typ == 27:  # PROC_READ: fd(4)|len(4)|off(8)|path(7)@16|content(64)@24
+        fd, ln = struct.unpack_from("<ii", d)
+        off = struct.unpack_from("<Q", d, 8)[0]
+        path = d[16:23].rstrip(b"\0").decode(errors="replace")
+        raw = d[24:88]
+        sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
+        return f"fd={fd} len={ln} off={off} path={path!r} hex={raw.hex()} ascii={sample}"
+    if typ == 28:  # DIRENT: fd(4)|pid(4)|d_name(40)@8
+        fd, dp = struct.unpack_from("<ii", d)
+        name = d[8:48].rstrip(b"\0").decode(errors="replace")
+        return f"fd={fd} pid={dp} d_name={name!r}"
+    if typ == 29:  # PTRACE_RET: req(4)|ret(8)@4|name@12
+        req, ret = struct.unpack_from("<iq", d)
+        name = d[12:].rstrip(b"\0").decode(errors="replace")
+        flag = " <== TRACEME-FAIL(anti-debug)" if req == 0 and ret < 0 else ""
+        return f"req={req}({name}) ret={ret}{flag}"
     if typ == 23:
         fd, ln = struct.unpack_from("<ii", d)
         return f"fd={fd} len={ln} {d[8:].rstrip(bytes([0])).decode(errors='replace')}"
@@ -110,6 +133,54 @@ def main():
                 print(line(e, "*" if e[2] == c[2] else " "))
         return
 
+    if mode == "proc":
+        # 内容级侦察：PROC_READ 按 (pid,fd,path) 拼串 + needle 标注；
+        # DIRENT 列线程/目录名；PTRACE_RET 单独列出 TRACEME 反调试。
+        from collections import defaultdict
+        streams = defaultdict(list)
+        dirents, ptraces = [], []
+        for ts, uid, pid, seq, typ, n, comm, val in E:
+            if typ == 27:
+                try:
+                    fd = int(val.split("fd=")[1].split()[0])
+                    path = val.split("path=")[1].split()[0].strip("'")
+                    hx = val.split("hex=")[1].split()[0]
+                    off = int(val.split("off=")[1].split()[0])
+                    streams[(pid, fd, path)].append((off, bytes.fromhex(hx)))
+                except (IndexError, ValueError): continue
+            elif typ == 28:
+                name = val.split("d_name=")[1].split("]")[0].strip("'") if "d_name=" in val else "?"
+                dirents.append((pid, comm, name))
+            elif typ == 29:
+                ptraces.append((pid, comm, val))
+        for (pid, fd, path), chunks in sorted(streams.items()):
+            chunks.sort()
+            blob = b"".join(c for _, c in chunks)
+            hits = [nd for nd in NEEDLES if nd.encode() in blob]
+            hit_tag = ("  <<< NEEDLE: " + ",".join(hits)) if hits else ""
+            print(f"=== pid={pid} fd={fd} path={path} bytes={len(blob)}{hit_tag} ===")
+            # 可打印串切分
+            runs, cur = [], bytearray()
+            for ch in blob:
+                if 32 <= ch < 127 or ch in (9, 10): cur.append(ch)
+                else:
+                    if len(cur) >= 3: runs.append(cur.decode(errors="replace"))
+                    cur = bytearray()
+            if len(cur) >= 3: runs.append(cur.decode(errors="replace"))
+            for s in runs[:40]: print("  " + s.replace("\t", " ").replace("\n", " "))
+        if dirents:
+            print(f"--- DIRENT ({len(dirents)}) ---")
+            for pid, comm, name in dirents[:60]:
+                hit = " <<<" if any(nd.lower() in name.lower() for nd in NEEDLES) else ""
+                print(f"  pid={pid} {comm:16s} d_name={name!r}{hit}")
+        if ptraces:
+            print(f"--- PTRACE_RET ({len(ptraces)}) ---")
+            for pid, comm, val in ptraces[:40]:
+                print(f"  pid={pid} {comm:16s} {val}")
+        if not streams and not dirents and not ptraces:
+            print("没有 PROC_READ/DIRENT/PTRACE_RET 事件——确认 v4.9.0+ 已加载并复现了检测行为")
+        return
+
     if mode == "read":
         # 按 (pid,fd) 把采样块按 seq 顺序拼成字节流，再按可打印串切分。
         # 逐字节 read 的 64B 块里，有效字节是每次 read 写入的那 len 字节顺序排列，
@@ -146,7 +217,7 @@ def main():
 
     for e in E:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25,26): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25,26,27,28,29): continue
         print(line(e))
 
 if __name__ == "__main__":
