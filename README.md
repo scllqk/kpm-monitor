@@ -47,6 +47,7 @@ char comm[16] | char data[24]
 
 ## 版本
 
+- 4.5.1（2026-11-23）：修 4.19 加载失败 `KP E unknown symbol: memset`——Makefile 加 `-ffreestanding -fno-builtin`，模块自带 memset/memcpy 本地实现；同时修 CI U 符号守卫的 awk 字段错误（原来 U 在 $1，`$2=="U"` 永远不匹配，守卫一直空跑）。
 - 4.5.0（2026-11-23，**阶段1 监测器扩展**）：事件 64B→128B（data 88B）、ring 1024→4096；CTL0 `clear` 清 ring、`uid=NNNN` 目标门控；新增 close/exit/statx/connect/sendto/getdents64/read hook；fd→路径表（openat 登记，read/close 带出路径）。21 个 hook（statx 只在 4.19 存在，4.4 自动跳过）。
 - 4.4.6（2026-11-23）：**4.19 参数 ABI 修正**——`__arm64_sys_*` 是 pt_regs 包装（1 参），真实 syscall 参数在 `regs->regs[0..5]`；此前按 `a->argN` 读到垃圾（文件名指针实测 0x38，strncpy 返回 -EFAULT）。所有 hook 改走 `sysarg()`：有 `sys_openat` 走直参，否则从 pt_regs 解包。
 - 4.4.5（2026-11-23）：4.19 上内核 `strncpy_from_user` 在 hook 上下文同样读不到用户指针（21396/21394 全失败），加 `copy_from_kernel_nofault`/`probe_kernel_read` 逐字节兜底并打印失败指针。

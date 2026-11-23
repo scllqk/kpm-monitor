@@ -5,7 +5,7 @@ KP_DIR ?= ./KernelPatch
 
 CC = $(TARGET_COMPILE)gcc
 
-KPM_CFLAGS := -O2
+KPM_CFLAGS := -O2 -ffreestanding -fno-builtin
 KPM_CFLAGS += -fno-stack-protector -fno-pic -fno-PIE
 KPM_CFLAGS += -fno-asynchronous-unwind-tables -fno-unwind-tables
 KPM_CFLAGS += -mgeneral-regs-only -mno-outline-atomics
