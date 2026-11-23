@@ -35,20 +35,6 @@ typedef unsigned short u16_t;
 typedef unsigned int u32_t;
 typedef unsigned char u8_t;
 
-/* KP 模块加载器不提供 libc：编译器可能为聚合零初始化生成 memset/memcpy。
- * 主动提供本地实现（volatile 写循环不会被优化回自身调用），保证无 U 符号。 */
-void *memset(void *p, int c, unsigned long n) {
-    volatile unsigned char *b = (volatile unsigned char *)p;
-    for (unsigned long i = 0; i < n; i++) b[i] = (unsigned char)c;
-    return p;
-}
-void *memcpy(void *dst, const void *src, unsigned long n) {
-    volatile unsigned char *d = (volatile unsigned char *)dst;
-    const volatile unsigned char *s = (const volatile unsigned char *)src;
-    for (unsigned long i = 0; i < n; i++) d[i] = s[i];
-    return dst;
-}
-
 /* ---------- 事件类型 ---------- */
 enum {
     BW_OPENAT = 1, BW_READLINKAT, BW_FACCESSAT, BW_FSTATAT, BW_EXECVE,
