@@ -12,15 +12,15 @@
 
 #include "watch.h"
 
-KPM_NAME("bangbang-watch");
-KPM_VERSION("4.5.1");
+KPM_NAME("kpm-monitor");
+KPM_VERSION("4.6.0");
 KPM_LICENSE("GPL v2");
-KPM_AUTHOR("proj");
-KPM_DESCRIPTION("syscall monitor v4: binary ring + comm tags + magic-path drain");
+KPM_AUTHOR("ScllQk");
+KPM_DESCRIPTION("App 生命周期 syscall 监视器：路径/文件/fd/网络/信号事件与事件倒推");
 
 static long kpm_init(const char *args, const char *event,
                      void *__user reserved) {
-    pr_info("bbw v4.5.1 init");
+    pr_info("kpm-monitor v4.6.0 init");
     bbw_install();
     return 0;
 }
@@ -33,7 +33,7 @@ static long kpm_ctl0(const char *args, char *__user out_msg, int outlen) {
     return 0;
 }
 static long kpm_exit(void *__user reserved) {
-    pr_info("bbw exit");
+    pr_info("kpm-monitor exit");
     bbw_uninstall();
     return 0;
 }

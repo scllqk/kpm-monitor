@@ -1,4 +1,4 @@
-/* bbw v4.5.0 — syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+/* kpm-monitor v4.6.0 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
  *
  * 阶段1 扩展（2026-11-23）：
  *   - 事件 64B→128B（data 88B，路径不再 23 字符截断），ring 1024→4096
@@ -355,7 +355,7 @@ static int path_interesting(const char *p) {
 }
 
 /* ---------- 读取通道 ---------- */
-#define BW_DUMP_PATH "/data/local/tmp/.bbwdump"
+#define BW_DUMP_PATH "/data/local/tmp/.kpmmondump"
 struct ch_fd { int fd; ulong_t cursor; };
 static struct ch_fd ch_fds[8];
 static int uid_can_drain(void) {
@@ -605,16 +605,16 @@ static u32_t parse_u32(const char *s) {
 void bbw_ctl(const char *args, char *out, int outlen) {
     if (args && args[0] == 'c') {          /* clear */
         ring_clear();
-        pr_info("[BBW] ring cleared");
+        pr_info("[KPMMON] ring cleared");
     } else if (args && args[0] == 'u') {   /* uid=NNNN */
         const char *p = args;
         while (*p && *p != '=') p++;
         if (*p == '=') { target_uid = parse_u32(p + 1);
-            pr_info("[BBW] target uid=%u", target_uid); }
+            pr_info("[KPMMON] target uid=%u", target_uid); }
     } else {
-        pr_info("[BBW] status seq=%u head=%lu drops=%lu target=%u comm=%d",
+        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%u comm=%d",
                 evt_seq, ring_head, ring_drops, target_uid, comm_off);
-        pr_info("[BBW] diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu",
+        pr_info("[KPMMON] diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu",
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit);
     }
     if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
@@ -638,7 +638,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[BBW] v4.5.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.6.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -646,21 +646,21 @@ void bbw_install(void) {
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
-        if (!ents[i].addr) { pr_info("[BBW] resolve fail %s", ents[i].sym); miss++; continue; }
+        if (!ents[i].addr) { pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue; }
         found++;
         hook_err_t err = hook_wrap(ents[i].addr, ents[i].nargs,
                                    ents[i].before, ents[i].after, 0);
-        if (!err) { ents[i].active = 1; installed++; pr_info("[BBW] hooked %s", ents[i].sym); }
-        else pr_info("[BBW] hook fail %s err=%d", ents[i].sym, err);
+        if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
+        else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
     }
-    pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
+    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.5.1-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.6.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[BBW] v4.5.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.6.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }

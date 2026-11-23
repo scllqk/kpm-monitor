@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""bbw (bangbang-watch) 事件流解码器 (64B v4.4.x / 128B v4.5.x 自动识别)
+"""kpm-monitor 事件流解码器 (64B v4.4.x / 128B v4.5.x 自动识别)
 用法:
-  python3 bbw_show.py bbw.bin [sig|path|all|trace] [uid] [trace_count]
+  python3 kpmmon_show.py events.bin [sig|path|all|trace] [uid] [trace_count]
   sig   - 信号/退出类（谁杀的，别加 uid）
   path  - 路径/文件类（App 在扫什么）
   all   - 全部事件

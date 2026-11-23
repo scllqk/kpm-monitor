@@ -27,7 +27,7 @@ jobs:
         run: |
           find . -maxdepth 3 -type f \( -name '*.c' -o -name '*.h' -o -name 'Makefile' \) -exec sed -i 's/\r$//' {} +
 
-      - name: Build bbw.kpm
+      - name: Build kpm-monitor.kpm
         run: |
           export TARGET_COMPILE=aarch64-none-elf-
           aarch64-none-elf-gcc --version | head -1
@@ -37,14 +37,14 @@ jobs:
       - name: Smoke check
         run: |
           set -e
-          strings -a bbw.kpm | grep -q "bangbang-watch"
-          strings -a bbw.kpm | grep -q "version=4.5.1"
-          aarch64-none-elf-nm bbw.kpm | grep -q "kpm_initcall"
-          aarch64-none-elf-nm bbw.kpm | grep -q "bbw_install"
+          strings -a kpm-monitor.kpm | grep -q "kpm-monitor"
+          strings -a kpm-monitor.kpm | grep -q "version=4.6.0"
+          aarch64-none-elf-nm kpm-monitor.kpm | grep -q "kpm_initcall"
+          aarch64-none-elf-nm kpm-monitor.kpm | grep -q "bbw_install"
           echo "--- undefined symbols (resolved by KP at load) ---"
-          aarch64-none-elf-nm bbw.kpm | grep ' U ' || true
+          aarch64-none-elf-nm kpm-monitor.kpm | grep ' U ' || true
           ALLOW="compat_copy_to_user compat_strncpy_from_user hook_wrap kallsyms_lookup_name kf_strlen printk sp_el0_is_current sp_el0_is_thread_info task_in_thread_info_offset thread_info_in_task thread_size unhook"
-          aarch64-none-elf-nm bbw.kpm | awk '$1=="U" {print $2}' | sort -u > /tmp/bbw-u.txt
+          aarch64-none-elf-nm kpm-monitor.kpm | awk '$1=="U" {print $2}' | sort -u > /tmp/bbw-u.txt
           while read -r s; do
             case " $ALLOW " in
               *" $s "*) ;;
@@ -56,8 +56,8 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bbw.kpm
-          path: bbw.kpm
+          name: kpm-monitor.kpm
+          path: kpm-monitor.kpm
           if-no-files-found: error
           retention-days: 7
 
@@ -65,4 +65,4 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" bbw.kpm --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" kpm-monitor.kpm --title "$GITHUB_REF_NAME" --generate-notes

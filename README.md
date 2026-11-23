@@ -1,17 +1,18 @@
-# bangbang-watch (bbw) KPM
+# kpm-monitor
 
-KernelPatch / APatch 内核态 syscall 监视器：15 个 syscall hook → 1024×64B 二进制环形缓冲 → 用户态经魔法路径读出。带 uid/pid + 线程名 comm 标签、×N 原位去重 + 128 次心跳、信号族（kill/tgkill/tkill/rt_sigqueueinfo/rt_tgsigqueueinfo）全覆盖。
+KernelPatch / APatch 内核态 **App 生命周期监视器**。通过 syscall hook 记录 App 扫过的路径与文件、打开的 fd、读取内容长度、网络连接与信号/退出事件，写入内核环形缓冲，再由用户态经魔法路径读出。支持按 uid 门控、fd→路径回溯，以及对任意事件向前倒推 N 个节点（崩溃/异常前的"面包屑"）。
 
 ## 目录
 
 - `src/main.c` — KPM 入口（`KPM_INIT` / `KPM_CTL0` / `KPM_EXIT`）
-- `src/watch.c` — hook、环形缓冲、读取通道
+- `src/watch.c` — hook、环形缓冲、fd→路径表、读取通道
+- `tools/kpmmon_show.py` — 事件解码器（自动识别 64B/128B，支持 trace 倒推）
 - `KernelPatch/` — 编译所需头文件快照（1.4MB，**不要改**）
 - `.github/workflows/build-kpm.yml` — GitHub Actions 构建
 
 ## 编译
 
-正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `bbw.kpm` 作为 artifact 上传；tag 同时发 Release。
+正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `kpm-monitor.kpm` 作为 artifact 上传；tag 同时发 Release。
 
 本地兜底（需自备 aarch64-none-elf 交叉链）：
 
@@ -21,46 +22,53 @@ make TARGET_COMPILE=aarch64-none-elf- KP_DIR=./KernelPatch
 
 ## 加载
 
-- KPatch-Next：`kpatch kpm load /data/local/tmp/bbw.kpm`
-- APatch 管理器：内核模块 → 加载
-- 重启后需重新加载（或确认开机自启）
+```bash
+K=/data/adb/modules/KPatch-Next/bin/kpatch
+$K kpm load /data/local/tmp/kpm-monitor.kpm
+$K kpm list
+```
 
-## 读取事件
+重启后需重新加载（或确认开机自启）。卸载：`$K kpm unload kpm-monitor`。
+
+## 采集与解码
 
 ```bash
 K=/data/adb/modules/KPatch-Next/bin/kpatch
-$K kpm ctl0 bangbang-watch clear            # 清空 ring
-$K kpm ctl0 bangbang-watch uid=10196        # 只记目标 uid（信号/退出类豁免）
-adb shell 'touch /data/local/tmp/.bbwdump; cat /data/local/tmp/.bbwdump > /sdcard/Download/bbw.bin'
-adb pull /sdcard/Download/bbw.bin .
-python3 tools/bbw_show.py bbw.bin all 10196
-python3 tools/bbw_show.py bbw.bin trace '' 30 CLOSE   # 任意事件往前倒 30 条
+$K kpm ctl0 kpm-monitor clear            # 清空 ring
+$K kpm ctl0 kpm-monitor uid=10196        # 只记目标 uid（信号/退出类豁免）
+$K kpm ctl0 kpm-monitor status           # 看 seq/drops/target/diag
+adb shell 'touch /data/local/tmp/.kpmmondump; cat /data/local/tmp/.kpmmondump > /sdcard/Download/events.bin'
+adb pull /sdcard/Download/events.bin .
+python3 tools/kpmmon_show.py events.bin all 10196
+python3 tools/kpmmon_show.py events.bin trace        # 崩溃/退出前 30 个节点
+python3 tools/kpmmon_show.py events.bin trace 10196 30 CLOSE
 ```
 
-内核侧只认绝对路径 `/data/local/tmp/.bbwdump`，且仅 uid 0/1000/2000 可 drain。v4.5+ 每条事件定长 128B（小端，旧版 64B 由解码器自动识别）：
+内核侧只认绝对路径 `/data/local/tmp/.kpmmondump`，且仅 uid 0/1000/2000 可 drain。v4.5+ 每条事件定长 128B（小端，旧版 64B 由解码器自动识别）：
 
 ```
 u64 ts(jiffies) | u32 uid | u32 pid | u32 seq | u16 type | u16 n
 char comm[16] | char data[88]
 ```
 
-ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表只记模块加载后 openat 打开的 fd，之前已打开的老 fd 路径为空。`trace` 模式可把任意事件（退出/信号/CLOSE/CONNECT/路径子串/seq）设为目标，打印它前面的 N 个节点。
+ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表只记模块加载后 openat 打开的 fd，之前已打开的老 fd 路径为空。`trace` 模式可把任意事件（退出/信号/CLOSE/CONNECT/路径子串/`seq=N`）设为目标，打印它前面的 N 个节点。
 
-`dmesg | grep '\[BBW\]'` 可看 hook 解析/安装状态、seq/head/drops/comm_off、`status`/`diag`。
+`dmesg | grep '\[KPMMON\]'` 可看 hook 解析/安装状态、seq/head/drops/comm_off、`status`/`diag`。
 
 ## 跨内核符号兼容
 
-4.4 内核导出 `sys_openat`，4.19+ 导出 `__arm64_sys_openat`，两者互斥。`resolve_sys()` 先查 `sys_*`，miss 再查 `__arm64_sys_*`；init 日志里的 `arm64sys=N` 是本次走回退的符号数。`__arch_copy_to_user` / `jiffies` / `init_task` 两台机器都在。
+4.4 内核导出 `sys_openat`，4.19+ 导出 `__arm64_sys_openat`，两者互斥。`resolve_sys()` 先查 `sys_*`，miss 再查 `__arm64_sys_*`；init 日志里的 `arm64sys=N` 是本次走回退的符号数。4.19 的 `__arm64_sys_*` 是 pt_regs 单参包装，所有取参统一走 `sysarg()`。`__arch_copy_to_user` / `jiffies` / `init_task` 两台机器都在。
 
 ## 版本
 
-- 4.5.1（2026-11-23）：修 4.19 加载失败 `KP E unknown symbol: memset`——Makefile 加 `-ffreestanding -fno-builtin`，模块自带 memset/memcpy 本地实现；同时修 CI U 符号守卫的 awk 字段错误（原来 U 在 $1，`$2=="U"` 永远不匹配，守卫一直空跑）。
+- 4.6.0（2026-11-23）：改名 `kpm-monitor`，作者署名 ScllQk，中文简介；模块名/CTL 命令/魔法路径/日志前缀/产物名统一改为 `kpm-monitor`/`[KPMMON]`/`.kpmmondump`；解码器更名 `kpmmon_show.py`。
+- 4.5.1（2026-11-23）：修 4.19 加载失败 `KP E unknown symbol: memset`——Makefile 加 `-ffreestanding -fno-builtin`；同时修 CI U 符号守卫的 awk 字段错误（原来 U 在 $1，`$2=="U"` 永远不匹配，守卫一直空跑）。
 - 4.5.0（2026-11-23，**阶段1 监测器扩展**）：事件 64B→128B（data 88B）、ring 1024→4096；CTL0 `clear` 清 ring、`uid=NNNN` 目标门控；新增 close/exit/statx/connect/sendto/getdents64/read hook；fd→路径表（openat 登记，read/close 带出路径）。21 个 hook（statx 只在 4.19 存在，4.4 自动跳过）。
 - 4.4.6（2026-11-23）：**4.19 参数 ABI 修正**——`__arm64_sys_*` 是 pt_regs 包装（1 参），真实 syscall 参数在 `regs->regs[0..5]`；此前按 `a->argN` 读到垃圾（文件名指针实测 0x38，strncpy 返回 -EFAULT）。所有 hook 改走 `sysarg()`：有 `sys_openat` 走直参，否则从 pt_regs 解包。
 - 4.4.5（2026-11-23）：4.19 上内核 `strncpy_from_user` 在 hook 上下文同样读不到用户指针（21396/21394 全失败），加 `copy_from_kernel_nofault`/`probe_kernel_read` 逐字节兜底并打印失败指针。
-- 4.4.4（2026-11-23）：修读取通道双内核根因——① `getuid/getpid` 必须用 `sys_` 全名解析（4.4 上只传裸名导致 NULL，uid 门槛拦掉通道）；② 4.19 上 KP 的 `compat_strncpy_from_user` 实测 34235/34222 次失败，改用内核导出的 `strncpy_from_user`（两台均有），失败才回退 KP helper。
+- 4.4.4（2026-11-23）：修读取通道双内核根因——① `getuid/getpid` 必须用 `sys_` 全名解析；② 4.19 上 KP 的 `compat_strncpy_from_user` 实测 34235/34222 次失败，改用内核导出的 `strncpy_from_user`，失败才回退 KP helper。
 - 4.4.3（2026-11-23，诊断版）：ctl0 status 增加 `openat/copyfail/pathhit/magic/fdreg/readhit` 计数器，定位读取通道 0 字节问题。
-- 4.4.2（2026-11-23）：修 `resolve_sys()` 重复前缀 bug——注册表里是 `sys_openat`，回退时又拼一次 `__arm64_sys_`，生成不存在的 `__arm64_sys_sys_openat`；4.19 实测修前 15 个 hook 全 miss、修后应全装。
-- 4.4.1（2026-11-23）：comm 偏移扫描兼容 `"swapper/N"` 并校验第 8 字节；`__arch_copy_to_user` miss 时回退 `raw_copy_to_user`；init 日志增加 `found/miss/installed` 汇总，便于两台内核逐项验收。
-- 4.4.0（2026-11-23）：`sys_*` ↔ `__arm64_sys_*` 自动回退；dedup 加 seq 校验 + 全临界区锁（修环形覆盖吞事件 / 撕裂槽越界写）；路径过滤恢复子串语义；字符串 hash 按 NUL 终止（修栈垃圾致去重失效及 `"v4-init"` 越界读）；fd 哨兵改 -1；nargs 按真实签名；ctl0 输出清理。
+- 4.4.2（2026-11-23）：修 `resolve_sys()` 重复前缀 bug——回退时又拼一次 `__arm64_sys_`，生成不存在的 `__arm64_sys_sys_openat`。
+- 4.4.1（2026-11-23）：comm 偏移扫描兼容 `"swapper/N"` 并校验第 8 字节；`__arch_copy_to_user` miss 时回退 `raw_copy_to_user`；init 日志增加 `found/miss/installed` 汇总。
+- 4.4.0（2026-11-23）：`sys_*` ↔ `__arm64_sys_*` 自动回退；dedup 加 seq 校验 + 全临界区锁；路径过滤恢复子串语义；字符串 hash 按 NUL 终止；fd 哨兵改 -1；nargs 按真实签名。
 - 4.3.0：二进制环形缓冲 + comm 标签 + 魔法路径读取通道（基线）。

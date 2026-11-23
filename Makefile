@@ -1,4 +1,4 @@
-# bangbang-watch KPM — 裸 Makefile（aarch64-none-elf，无 cmake）
+# kpm-monitor KPM — 裸 Makefile（aarch64-none-elf，无 cmake）
 # 本机交叉链自行注入：make TARGET_COMPILE=aarch64-none-elf-
 TARGET_COMPILE ?= aarch64-none-elf-
 KP_DIR ?= ./KernelPatch
@@ -13,12 +13,13 @@ KPM_CFLAGS += -mgeneral-regs-only -mno-outline-atomics
 INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir)) -I./src/include
 
+TARGET := kpm-monitor.kpm
 SRCS := ./src/main.c ./src/watch.c
 OBJS := $(SRCS:.c=.o)
 
-all: bbw.kpm
+all: $(TARGET)
 
-bbw.kpm: $(OBJS)
+$(TARGET): $(OBJS)
 	$(CC) -r -o $@ $^
 	find . -name '*.o' -exec rm -f {} +
 
