@@ -1,5 +1,7 @@
-/* kpm-monitor v4.9.0 — App syscall 监视器 syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v4.9.1 — App syscall 监视器（降载版） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v4.9.1（2026-11-24）：高频 read 降载——maps 采样熔断(采满2048后跳过)、
+ *   READ 事件节流(首次/长度变化/每256次)、last_len 缓存，锁操作降 2/3。
  * v4.9.0（2026-11-23）：PROC_READ(27)/DIRENT(28)/PTRACE_RET(29) 内容级侦察——
  *   read after 采样 /proc/self/status(TracerPid)、net/tcp(端口)、task(线程名)；
  *   getdents64 after 采样目录项名；ptrace 解码 request+ret(TRACEME 反调试)。
@@ -190,6 +192,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 #define FD_TABLE_N 1024
 #define FD_PATH_LEN 64
 struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
+                 u32_t done; int last_len;   /* v4.9.1 降载：采样熔断 + 读长度缓存 */
                  char path[FD_PATH_LEN]; char acc[64]; };
 static struct fd_path fd_table[FD_TABLE_N];
 
@@ -204,7 +207,7 @@ static void fd_put(u32_t pid, int fd, const char *path) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == 0 || (e->pid == pid && e->fd == fd)) {
             e->pid = pid; e->fd = fd;
-            e->reads = 0; e->nsamp = 0; e->acc_n = 0;
+            e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->done = 0; e->last_len = -1;
             int k = 0;
             while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
             e->path[k] = 0;
@@ -231,8 +234,9 @@ static void fd_get(u32_t pid, int fd, char *out, int outlen) {
 }
 /* 一次读取事件里同时取路径、递增读计数并决定是否采样（单锁，热路径省一次加锁） */
 static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
+                         int len, u32_t *done, int *last_len,
                          char *out, int outlen) {
-    *reads = 0; *nsamp = 0;
+    *reads = 0; *nsamp = 0; *done = 0; *last_len = -1;
     if (out && outlen > 0) out[0] = 0;
     bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
@@ -241,7 +245,10 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
         if (e->pid != pid || e->fd != fd) continue;
         e->reads++;
         *reads = e->reads;
-        *nsamp = 0;   /* 采样由 fd_acc_sample 决定 */
+        *nsamp = e->nsamp;
+        *done = e->done;
+        *last_len = e->last_len;   /* 上一次长度（更新前），供节流判断 */
+        if (len > 0 && len != e->last_len) e->last_len = len;
         if (out && outlen > 0) {
             int k = 0;
             while (k < outlen - 1 && e->path[k]) { out[k] = e->path[k]; k++; }
@@ -273,6 +280,7 @@ static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
             e->nsamp++;
             e->acc_n = 0;
             ready = 1;
+            if (e->nsamp >= cap) e->done = 1;   /* v4.9.1 熔断：采满后不再累加 */
         }
         break;
     }
@@ -573,14 +581,21 @@ static void on_read(hook_fargs3_t *a, void *ud) {
         if (uid_wanted(uid, BW_READ) || uid_wanted(uid, BW_READS)) {
             char path[FD_PATH_LEN];
             ulong_t reads = 0;
-            u32_t nsamp = 0;
-            fd_note_read(pid, fd, &reads, &nsamp, path, sizeof(path));
-            char d[PAYLOAD];
-            for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-            *(int *)&d[0] = fd;
-            *(int *)&d[4] = (int)sysarg(a, 2);
-            for (int i = 0; i < PAYLOAD - 8 && path[i]; i++) d[8 + i] = path[i];
-            evt_put(BW_READ, d, PAYLOAD);
+            u32_t nsamp = 0, done = 0;
+            int last_len = -1;
+            int rdlen = (int)sysarg(a, 2);
+            fd_note_read(pid, fd, &reads, &nsamp, rdlen, &done, &last_len,
+                         path, sizeof(path));
+            /* v4.9.1 降载：READ 事件只在 首次 / 长度变化 / 每256次 发一次。
+             * 路径+长度信息靠 dedup 计数保留，逐字节扫描不再每次付 hash+锁。 */
+            if (reads == 1 || last_len != rdlen || (reads & 255) == 0) {
+                char d[PAYLOAD];
+                for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+                *(int *)&d[0] = fd;
+                *(int *)&d[4] = rdlen;
+                for (int i = 0; i < PAYLOAD - 8 && path[i]; i++) d[8 + i] = path[i];
+                evt_put(BW_READ, d, PAYLOAD);
+            }
 
             /* /proc/self/maps 连续 64B 块采样（上限 2048 条） */
             int maps_match = 0;
@@ -594,7 +609,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                     char s[PAYLOAD];
                     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
                     ulong_t start = 0;
-                    if (fd_acc_sample(pid, fd, (const void *)sysarg(a, 1),
+                    if (!done && fd_acc_sample(pid, fd, (const void *)sysarg(a, 1),
                                       (int)sysarg(a, 2), s + 16, &start, 2048)) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = (int)sysarg(a, 2);
@@ -932,7 +947,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.9.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.9.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -949,12 +964,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.9.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.9.1-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.9.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.9.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
