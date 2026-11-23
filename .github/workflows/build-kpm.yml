@@ -38,7 +38,7 @@ jobs:
         run: |
           set -e
           strings -a bbw.kpm | grep -q "bangbang-watch"
-          strings -a bbw.kpm | grep -q "version=4.4.3"
+          strings -a bbw.kpm | grep -q "version=4.4.4"
           aarch64-none-elf-nm bbw.kpm | grep -q "kpm_initcall"
           aarch64-none-elf-nm bbw.kpm | grep -q "bbw_install"
           echo "--- undefined symbols (resolved by KP at load) ---"

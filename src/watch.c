@@ -1,8 +1,7 @@
-/* bbw v4.4.2 — 二进制环形缓冲事件流 + comm 标签 + 魔法路径读取通道
+/* bbw v4.4.4 — 二进制环形缓冲事件流 + comm 标签 + 魔法路径读取通道
  *
- * 相对 v4.3 的修复（依据真机 4.4.302 / 4.19.325 kallsyms 实测）：
- *   0. v4.4.2：修回退符号名重复前缀（__arm64_sys_sys_openat），4.19 实测修前 15 hook 全 miss
- *   0a. v4.4.1：comm 偏移兼容 "swapper/N"；copy_to_user 回退；init 汇总日志
+ * 相对 v4.3 的修复（依据真机 4.4.302 / 4.19.325 实测）：
+ *   0. v4.4.4：getuid/getpid 用 sys_ 全名解析；路径拷贝改用内核 strncpy_from_user
  *   1. 符号兼容：4.4 导出 sys_*、4.19+ 导出 __arm64_sys_*，resolve_sys() 自动回退
  *   2. dedup：全临界区加锁 + seq 校验，修环形覆盖后吞事件 / 撕裂槽越界写
  *   3. 路径过滤恢复子串语义（v4.3 的前缀匹配漏掉 /vendor/.../libfrida*.so）
@@ -88,6 +87,7 @@ static void bbw_copy_evt(struct bw_evt *dst, const struct bw_evt *src) {
 static long (*getuid_p)(void) = 0;
 static long (*getpid_p)(void) = 0;
 static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
+static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
 static ulong_t *jiffies_p = 0;
 static int comm_off = -1;
 static int compat_arm64 = 0;   /* 本次走 __arm64_sys_* 回退的符号数 */
@@ -274,13 +274,21 @@ static int uid_can_drain(void) {
     return u == 0 || u == 2000 || u == 1000;
 }
 
+/* 4.19 实测 KP 的 compat_strncpy_from_user 几乎每次返回 <=0（34222 次
+ * openat / 34235 次失败），改用内核导出的 strncpy_from_user（两台机都有）；
+ * 拿不到再回退 KP helper。 */
+static long bbw_copy_path(char *dst, const void *src, long n) {
+    if (strncpy_from_user_p) return strncpy_from_user_p(dst, src, n);
+    return compat_strncpy_from_user(dst, (const char __user *)src, n);
+}
+
 /* ---------- syscall 钩子 ---------- */
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
     dbg_openat++;
     a->local.data1 = 0;   /* 框架不清 local 槽，每次入口必须显式清零 */
     char b[96];
-    if (compat_strncpy_from_user(b, (const void *)a->arg1, 95) <= 0) {
+    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) {
         dbg_copyfail++;
         return;
     }
@@ -352,7 +360,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
 static void on_readlinkat(hook_fargs4_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (compat_strncpy_from_user(b, (const void *)a->arg1, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_READLINKAT, b, 0);
 }
@@ -360,7 +368,7 @@ static void on_readlinkat(hook_fargs4_t *a, void *ud) {
 static void on_faccessat(hook_fargs3_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (compat_strncpy_from_user(b, (const void *)a->arg1, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_FACCESSAT, b, 0);
 }
@@ -368,7 +376,7 @@ static void on_faccessat(hook_fargs3_t *a, void *ud) {
 static void on_fstatat(hook_fargs4_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (compat_strncpy_from_user(b, (const void *)a->arg1, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)a->arg1, 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_FSTATAT, b, 0);
 }
@@ -376,7 +384,7 @@ static void on_fstatat(hook_fargs4_t *a, void *ud) {
 static void on_execve(hook_fargs3_t *a, void *ud) {
     (void)ud;
     char b[96];
-    if (compat_strncpy_from_user(b, (const void *)a->arg0, 95) <= 0) return;
+    if (bbw_copy_path(b, (const void *)a->arg0, 95) <= 0) return;
     b[95] = 0;
     evt_put(BW_EXECVE, b, 0);
 }
@@ -481,9 +489,12 @@ void bbw_ctl(const char *args, char *out, int outlen) {
 
 void bbw_install(void) {
     int found = 0, miss = 0, installed = 0, c2u_raw = 0;
-    getuid_p = (typeof(getuid_p))resolve_sys("getuid");
-    getpid_p = (typeof(getpid_p))resolve_sys("getpid");
+    /* 必须传全名 sys_getuid/sys_getpid：resolve_sys 会剥 sys_ 再拼
+     * __arm64_sys_，两个内核都能命中；只传 "getuid" 在 4.4 上全 miss */
+    getuid_p = (typeof(getuid_p))resolve_sys("sys_getuid");
+    getpid_p = (typeof(getpid_p))resolve_sys("sys_getpid");
     copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("__arch_copy_to_user");
+    strncpy_from_user_p = (typeof(strncpy_from_user_p))kallsyms_lookup_name("strncpy_from_user");
     if (!copy_to_user_p) {
         /* 个别内核未导出 __arch_*，退到 raw_copy_to_user（签名相同） */
         copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
@@ -493,9 +504,10 @@ void bbw_install(void) {
     derive_comm_off();
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
 
-    pr_info("[BBW] v4.4.3 init uid=%d pid=%d c2u=%d(%s) jif=%d comm=%d arm64sys=%d",
+    pr_info("[BBW] v4.4.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
-            c2u_raw ? "raw" : "arch", jiffies_p ? 1 : 0, comm_off, compat_arm64);
+            c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
+            jiffies_p ? 1 : 0, comm_off, compat_arm64);
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
@@ -517,7 +529,7 @@ void bbw_install(void) {
     }
     pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.4.3-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.4.4-init", 0);
 }
 
 void bbw_uninstall(void) {
