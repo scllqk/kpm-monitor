@@ -88,6 +88,8 @@ static long (*getuid_p)(void) = 0;
 static long (*getpid_p)(void) = 0;
 static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
+/* 4.19 上连内核 strncpy_from_user 也读不到用户指针；nofault 读取兜底 */
+static long (*nofault_read_p)(void *, const void *, unsigned long) = 0;
 static ulong_t *jiffies_p = 0;
 static int comm_off = -1;
 static int compat_arm64 = 0;   /* 本次走 __arm64_sys_* 回退的符号数 */
@@ -278,7 +280,29 @@ static int uid_can_drain(void) {
  * openat / 34235 次失败），改用内核导出的 strncpy_from_user（两台机都有）；
  * 拿不到再回退 KP helper。 */
 static long bbw_copy_path(char *dst, const void *src, long n) {
-    if (strncpy_from_user_p) return strncpy_from_user_p(dst, src, n);
+    long r = -1;
+    if (strncpy_from_user_p) {
+        r = strncpy_from_user_p(dst, src, n);
+        if (r > 0) return r;
+    }
+    /* nofault 逐字节读，绕开 uaccess 状态；路径一般 < 96 字节 */
+    if (nofault_read_p && src) {
+        long off = 0;
+        char c = 0;
+        while (off < n) {
+            if (nofault_read_p(&c, (const char *)src + off, 1) != 0) break;
+            dst[off] = c;
+            if (!c) return off;
+            off++;
+        }
+        if (off > 0) return off;
+    }
+    if (r <= 0) {
+        static int ndbg = 0;
+        if (++ndbg <= 3)
+            pr_info("[BBW] copyfail src=%lx r=%ld sfu=%d nf=%d",
+                    (ulong_t)src, r, strncpy_from_user_p ? 1 : 0, nofault_read_p ? 1 : 0);
+    }
     return compat_strncpy_from_user(dst, (const char __user *)src, n);
 }
 
@@ -495,6 +519,9 @@ void bbw_install(void) {
     getpid_p = (typeof(getpid_p))resolve_sys("sys_getpid");
     copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("__arch_copy_to_user");
     strncpy_from_user_p = (typeof(strncpy_from_user_p))kallsyms_lookup_name("strncpy_from_user");
+    nofault_read_p = (typeof(nofault_read_p))kallsyms_lookup_name("copy_from_kernel_nofault");
+    if (!nofault_read_p)
+        nofault_read_p = (typeof(nofault_read_p))kallsyms_lookup_name("probe_kernel_read");
     if (!copy_to_user_p) {
         /* 个别内核未导出 __arch_*，退到 raw_copy_to_user（签名相同） */
         copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
@@ -504,10 +531,10 @@ void bbw_install(void) {
     derive_comm_off();
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
 
-    pr_info("[BBW] v4.4.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[BBW] v4.4.5 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
-            jiffies_p ? 1 : 0, comm_off, compat_arm64);
+            nofault_read_p ? 1 : 0, jiffies_p ? 1 : 0, comm_off, compat_arm64);
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
@@ -529,7 +556,7 @@ void bbw_install(void) {
     }
     pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.4.4-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.4.5-init", 0);
 }
 
 void bbw_uninstall(void) {

@@ -47,6 +47,7 @@ char comm[16] | char data[24]
 
 ## 版本
 
+- 4.4.5（2026-11-23）：4.19 上内核 `strncpy_from_user` 在 hook 上下文同样读不到用户指针（21396/21394 全失败），加 `copy_from_kernel_nofault`/`probe_kernel_read` 逐字节兜底并打印失败指针。
 - 4.4.4（2026-11-23）：修读取通道双内核根因——① `getuid/getpid` 必须用 `sys_` 全名解析（4.4 上只传裸名导致 NULL，uid 门槛拦掉通道）；② 4.19 上 KP 的 `compat_strncpy_from_user` 实测 34235/34222 次失败，改用内核导出的 `strncpy_from_user`（两台均有），失败才回退 KP helper。
 - 4.4.3（2026-11-23，诊断版）：ctl0 status 增加 `openat/copyfail/pathhit/magic/fdreg/readhit` 计数器，定位读取通道 0 字节问题。
 - 4.4.2（2026-11-23）：修 `resolve_sys()` 重复前缀 bug——注册表里是 `sys_openat`，回退时又拼一次 `__arm64_sys_`，生成不存在的 `__arm64_sys_sys_openat`；4.19 实测修前 15 个 hook 全 miss、修后应全装。
