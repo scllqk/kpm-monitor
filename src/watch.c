@@ -1,6 +1,7 @@
-/* bbw v4.4 — 二进制环形缓冲事件流 + comm 标签 + 魔法路径读取通道
+/* bbw v4.4.1 — 二进制环形缓冲事件流 + comm 标签 + 魔法路径读取通道
  *
  * 相对 v4.3 的修复（依据真机 4.4.302 / 4.19.325 kallsyms 实测）：
+ *   0. v4.4.1：comm 偏移兼容 "swapper/N"；copy_to_user 回退；init 汇总日志
  *   1. 符号兼容：4.4 导出 sys_*、4.19+ 导出 __arm64_sys_*，resolve_sys() 自动回退
  *   2. dedup：全临界区加锁 + seq 校验，修环形覆盖后吞事件 / 撕裂槽越界写
  *   3. 路径过滤恢复子串语义（v4.3 的前缀匹配漏掉 /vendor/.../libfrida*.so）
@@ -106,14 +107,17 @@ static void *resolve_sys(const char *name) {
     return p;
 }
 
-/* 运行时派生 task_struct.comm 偏移：扫 init_task 找 "swapper" */
+/* 运行时派生 task_struct.comm 偏移：扫 init_task 找 "swapper"（兼容 "swapper/N"）
+ * 4.4 / 4.19 的 task_struct 布局不同，动态扫描比写死偏移可靠；
+ * 校验第 8 字节必须是 NUL 或 '/'，避免扫到相邻内存里的同名词误判。 */
 static void derive_comm_off(void) {
     ulong_t it = (ulong_t)kallsyms_lookup_name("init_task");
     if (!it) return;
     for (int off = 0x40; off < 0x1000; off += 4) {
         const char *c = (const char *)it + off;
         if (c[0]=='s' && c[1]=='w' && c[2]=='a' && c[3]=='p' &&
-            c[4]=='p' && c[5]=='e' && c[6]=='r') { comm_off = off; return; }
+            c[4]=='p' && c[5]=='e' && c[6]=='r' &&
+            (c[7] == 0 || c[7] == '/')) { comm_off = off; return; }
     }
 }
 
@@ -459,33 +463,44 @@ void bbw_ctl(const char *args, char *out, int outlen) {
 }
 
 void bbw_install(void) {
+    int found = 0, miss = 0, installed = 0, c2u_raw = 0;
     getuid_p = (typeof(getuid_p))resolve_sys("getuid");
     getpid_p = (typeof(getpid_p))resolve_sys("getpid");
     copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("__arch_copy_to_user");
+    if (!copy_to_user_p) {
+        /* 个别内核未导出 __arch_*，退到 raw_copy_to_user（签名相同） */
+        copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
+        c2u_raw = 1;
+    }
     jiffies_p = (ulong_t *)kallsyms_lookup_name("jiffies");
     derive_comm_off();
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
 
-    pr_info("[BBW] v4 init uid=%d pid=%d c2u=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[BBW] v4.4.1 init uid=%d pid=%d c2u=%d(%s) jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
-            jiffies_p ? 1 : 0, comm_off, compat_arm64);
+            c2u_raw ? "raw" : "arch", jiffies_p ? 1 : 0, comm_off, compat_arm64);
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
         if (!ents[i].addr) {
             pr_info("[BBW] resolve fail %s", ents[i].sym);
+            miss++;
             continue;
         }
+        found++;
         hook_err_t err = hook_wrap(ents[i].addr, ents[i].nargs,
                                    ents[i].before, ents[i].after, 0);
         if (!err) {
             ents[i].active = 1;
+            installed++;
             pr_info("[BBW] hooked %s", ents[i].sym);
         } else {
             pr_info("[BBW] hook fail %s err=%d", ents[i].sym, err);
         }
     }
-    evt_put(BW_LIFECYCLE, "v4.4-init", 0);
+    pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
+            found, miss, installed, compat_arm64);
+    evt_put(BW_LIFECYCLE, "v4.4.1-init", 0);
 }
 
 void bbw_uninstall(void) {

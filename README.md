@@ -47,5 +47,6 @@ char comm[16] | char data[24]
 
 ## 版本
 
+- 4.4.1（2026-11-23）：comm 偏移扫描兼容 `"swapper/N"` 并校验第 8 字节；`__arch_copy_to_user` miss 时回退 `raw_copy_to_user`；init 日志增加 `found/miss/installed` 汇总，便于两台内核逐项验收。
 - 4.4.0（2026-11-23）：`sys_*` ↔ `__arm64_sys_*` 自动回退；dedup 加 seq 校验 + 全临界区锁（修环形覆盖吞事件 / 撕裂槽越界写）；路径过滤恢复子串语义；字符串 hash 按 NUL 终止（修栈垃圾致去重失效及 `"v4-init"` 越界读）；fd 哨兵改 -1；nargs 按真实签名；ctl0 输出清理。
 - 4.3.0：二进制环形缓冲 + comm 标签 + 魔法路径读取通道（基线）。
