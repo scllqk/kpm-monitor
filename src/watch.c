@@ -265,6 +265,10 @@ static int path_interesting(const char *p) {
 struct ch_fd { int fd; ulong_t cursor; };
 static struct ch_fd ch_fds[8];   /* fd == -1 表示空槽 */
 
+/* 临时诊断计数器（ctl0 status 打印，定位读取通道断点） */
+static ulong_t dbg_openat = 0, dbg_copyfail = 0, dbg_pathhit = 0;
+static ulong_t dbg_magic = 0, dbg_fdreg = 0, dbg_readhit = 0;
+
 static int uid_can_drain(void) {
     long u = getuid_p ? getuid_p() : 9999;
     return u == 0 || u == 2000 || u == 1000;
@@ -273,16 +277,21 @@ static int uid_can_drain(void) {
 /* ---------- syscall 钩子 ---------- */
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
+    dbg_openat++;
     a->local.data1 = 0;   /* 框架不清 local 槽，每次入口必须显式清零 */
     char b[96];
-    if (compat_strncpy_from_user(b, (const void *)a->arg1, 95) <= 0) return;
+    if (compat_strncpy_from_user(b, (const void *)a->arg1, 95) <= 0) {
+        dbg_copyfail++;
+        return;
+    }
     b[95] = 0;
-    if (path_interesting(b)) evt_put(BW_OPENAT, b, 0);
+    if (path_interesting(b)) { dbg_pathhit++; evt_put(BW_OPENAT, b, 0); }
     /* 读取通道命中：仅 shell/root/system，且必须整串相等 */
     {
         const char *a2 = BW_DUMP_PATH, *b2 = b;
         while (*a2 && *b2 && *a2 == *b2) { a2++; b2++; }
         if (*a2 == 0 && *b2 == 0 && uid_can_drain()) {
+            dbg_magic++;
             a->local.data1 = 1;
             static int ndbg1 = 0;
             if (++ndbg1 <= 5) pr_info("[BBW] DBG1 openat matched .bbwdump uid=%ld", getuid_p ? getuid_p() : -1);
@@ -297,10 +306,10 @@ static void on_openat_after(hook_fargs4_t *a, void *ud) {
     static int ndbg2 = 0;
     if (++ndbg2 <= 5) pr_info("[BBW] DBG2 after: fd=%ld data1=%lu", fd, a->local.data1);
     for (int i = 0; i < 8; i++) {
-        if (ch_fds[i].fd == fd) { ch_fds[i].cursor = ring_tail; return; }
+        if (ch_fds[i].fd == fd) { ch_fds[i].cursor = ring_tail; dbg_fdreg++; return; }
     }
     for (int i = 0; i < 8; i++) {
-        if (ch_fds[i].fd == -1) { ch_fds[i].fd = fd; ch_fds[i].cursor = ring_tail; return; }
+        if (ch_fds[i].fd == -1) { ch_fds[i].fd = fd; ch_fds[i].cursor = ring_tail; dbg_fdreg++; return; }
     }
 }
 
@@ -312,6 +321,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
         if (ch_fds[i].fd >= 0 && ch_fds[i].fd == fd) { slot = i; break; }
     }
     if (slot < 0) return;
+    dbg_readhit++;
     static int ndbg3 = 0;
     if (++ndbg3 <= 5) pr_info("[BBW] DBG3 read matched slot=%d fd=%d", slot, fd);
 
@@ -464,6 +474,8 @@ void bbw_ctl(const char *args, char *out, int outlen) {
     (void)args; (void)outlen;
     pr_info("[BBW] status seq=%u head=%lu drops=%lu comm_off=%d",
             evt_seq, ring_head, ring_drops, comm_off);
+    pr_info("[BBW] diag openat=%lu copyfail=%lu pathhit=%lu magic=%lu fdreg=%lu readhit=%lu",
+            dbg_openat, dbg_copyfail, dbg_pathhit, dbg_magic, dbg_fdreg, dbg_readhit);
     if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
 }
 
@@ -481,7 +493,7 @@ void bbw_install(void) {
     derive_comm_off();
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
 
-    pr_info("[BBW] v4.4.2 init uid=%d pid=%d c2u=%d(%s) jif=%d comm=%d arm64sys=%d",
+    pr_info("[BBW] v4.4.3 init uid=%d pid=%d c2u=%d(%s) jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", jiffies_p ? 1 : 0, comm_off, compat_arm64);
 
@@ -505,7 +517,7 @@ void bbw_install(void) {
     }
     pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.4.2-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.4.3-init", 0);
 }
 
 void bbw_uninstall(void) {

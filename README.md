@@ -47,6 +47,7 @@ char comm[16] | char data[24]
 
 ## 版本
 
+- 4.4.3（2026-11-23，诊断版）：ctl0 status 增加 `openat/copyfail/pathhit/magic/fdreg/readhit` 计数器，定位读取通道 0 字节问题。
 - 4.4.2（2026-11-23）：修 `resolve_sys()` 重复前缀 bug——注册表里是 `sys_openat`，回退时又拼一次 `__arm64_sys_`，生成不存在的 `__arm64_sys_sys_openat`；4.19 实测修前 15 个 hook 全 miss、修后应全装。
 - 4.4.1（2026-11-23）：comm 偏移扫描兼容 `"swapper/N"` 并校验第 8 字节；`__arch_copy_to_user` miss 时回退 `raw_copy_to_user`；init 日志增加 `found/miss/installed` 汇总，便于两台内核逐项验收。
 - 4.4.0（2026-11-23）：`sys_*` ↔ `__arm64_sys_*` 自动回退；dedup 加 seq 校验 + 全临界区锁（修环形覆盖吞事件 / 撕裂槽越界写）；路径过滤恢复子串语义；字符串 hash 按 NUL 终止（修栈垃圾致去重失效及 `"v4-init"` 越界读）；fd 哨兵改 -1；nargs 按真实签名；ctl0 输出清理。
