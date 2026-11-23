@@ -42,6 +42,7 @@ adb pull /sdcard/Download/events.bin .
 python3 tools/kpmmon_show.py events.bin all 10196
 python3 tools/kpmmon_show.py events.bin trace        # 崩溃/退出前 30 个节点
 python3 tools/kpmmon_show.py events.bin trace 10196 30 CLOSE
+python3 tools/kpmmon_show.py events.bin read          # 采样块按(pid,fd)拼成可读串
 ```
 
 内核侧只认绝对路径 `/data/local/tmp/.kpmmondump`，且仅 uid 0/1000/2000 可 drain。v4.5+ 每条事件定长 128B（小端，旧版 64B 由解码器自动识别）：
@@ -76,6 +77,9 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 ## 版本
 
+- 4.8.2（2026-11-23）：独立短读采样表 `rs_table`（512 条）——v4.8.1 依赖 fd_table 建条目，实测 fdreg=11215 远超容量 1024、8 槽线性探测全满，私有 fd（fd=130，逐字节读 1132 次）建不成条目导致 type 26 零触发；本版按 (pid,fd) 独立累加，与路径登记解耦。
+- 4.8.1（2026-11-23）：修 v4.8.0 漏采私有 fd——`fd_acc_sample` 现在为未登记路径的 fd 动态建采样条目（`create` 参数），真机验证抓到 `fd=126` 的 1092 次短读内容。
+- 4.8.0（2026-11-23）：通用 READ 短读采样（type 26, `BW_READ_SAMPLE`）——对所有 `len<=8` 的 read 按 (pid,fd) 累加 64B 块（不依赖 fd 是否有路径，覆盖 pid 6980 读 `fd=126` 这类未登记路径的私有 fd）；独立于 MAPS_SAMPLE 的 2048 上限，本类 cap 512 条防挤爆 ring。解码器加 `read` mode 把采样块按 (pid,fd) 拼成可读串，还原被扫描的 needle/映射行。注：KILL_SITE（v4.7.0）已回退——它只能抓到 bionic abort 的 svc 通用路径，定位不到用户态判决点。
 - 4.6.4（2026-11-23）：采样上限 640→2048 条（128KB）；640 条时样本在扫描早期就发完、被后续事件挤出 ring，dump 里一条都看不到。
 - 4.6.3（2026-11-23）：maps 连续采样上限 64 条→640 条（4KB→40KB），覆盖 App 自身 so 所在的 maps 后半段。
 - 4.6.2（2026-11-23）：`MAPS_SAMPLE` 改为连续 64B 块（原来每次只读 1 字节、24B 样本里只有首字节有效），每条带 maps 偏移，上限 64 条 = 4KB 原文。
