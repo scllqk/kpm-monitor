@@ -29,12 +29,12 @@ def decode_value(typ, d):
     if typ == 17:
         fd = struct.unpack_from("<i", d)[0]
         return f"fd={fd} {d[4:].rstrip(bytes([0])).decode(errors='replace')}"
-    if typ == 25:  # MAPS_SAMPLE: fd,len,read_idx + 24B buffer + path
-        fd, ln, idx = struct.unpack_from("<iiI", d)
-        raw = d[12:36]
+    if typ == 25:  # MAPS_SAMPLE: fd,len,start(u64) + 64B contiguous maps chunk
+        fd, ln = struct.unpack_from("<ii", d)
+        start = struct.unpack_from("<Q", d, 8)[0]
+        raw = d[16:80]
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
-        path = d[36:].rstrip(b"\0").decode(errors="replace")
-        return f"fd={fd} len={ln} read#{idx} hex={raw.hex()} ascii={sample} path={path}"
+        return f"fd={fd} len={ln} maps_off={start} hex={raw.hex()} ascii={sample}"
     if typ == 23:
         fd, ln = struct.unpack_from("<ii", d)
         return f"fd={fd} len={ln} {d[8:].rstrip(bytes([0])).decode(errors='replace')}"

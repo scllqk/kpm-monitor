@@ -1,4 +1,4 @@
-/* kpm-monitor v4.6.1 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+/* kpm-monitor v4.6.2 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
  *
  * 阶段1 扩展（2026-11-23）：
  *   - 事件 64B→128B（data 88B，路径不再 23 字符截断），ring 1024→4096
@@ -174,7 +174,8 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 /* ---------- fd → 路径表（pid+fd 哈希） ---------- */
 #define FD_TABLE_N 1024
 #define FD_PATH_LEN 64
-struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp; char path[FD_PATH_LEN]; };
+struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
+                 char path[FD_PATH_LEN]; char acc[64]; };
 static struct fd_path fd_table[FD_TABLE_N];
 
 static unsigned int fd_hash(u32_t pid, int fd) {
@@ -188,7 +189,7 @@ static void fd_put(u32_t pid, int fd, const char *path) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == 0 || (e->pid == pid && e->fd == fd)) {
             e->pid = pid; e->fd = fd;
-            e->reads = 0; e->nsamp = 0;
+            e->reads = 0; e->nsamp = 0; e->acc_n = 0;
             int k = 0;
             while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
             e->path[k] = 0;
@@ -225,10 +226,7 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
         if (e->pid != pid || e->fd != fd) continue;
         e->reads++;
         *reads = e->reads;
-        /* 前 64 次采样：第 1 次 + 每 512 字节一次，覆盖 maps 全貌且不刷屏 */
-        if (e->nsamp < 64) {
-            if (e->reads == 1 || (e->reads & 511) == 0) *nsamp = ++e->nsamp;
-        }
+        *nsamp = 0;   /* 采样由 fd_acc_sample 决定 */
         if (out && outlen > 0) {
             int k = 0;
             while (k < outlen - 1 && e->path[k]) { out[k] = e->path[k]; k++; }
@@ -238,11 +236,32 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
     }
     bw_lock_r();
 }
-/* 从用户态缓冲区取二进制样本（nofault，不会因 NUL 提前停） */
-static int sample_buf(char *dst, const void *src, int n) {
-    if (!src || !nofault_read_p) return 0;
-    if (nofault_read_p(dst, src, n) == 0) return n;
-    return 0;
+/* /proc/self/maps 连续采样：把每次 read 的字节累加成 64B 块再发一条事件。
+ * 上限 64 条 = 4096B 连续 maps 原文；nofault 读取，不受 NUL 影响。 */
+static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
+                         char *out64, ulong_t *start) {
+    int ready = 0;
+    if (!ubuf || len <= 0 || !nofault_read_p) return 0;
+    bw_lock_a();
+    unsigned int h = fd_hash(pid, fd);
+    for (int i = 0; i < 8; i++) {
+        struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
+        if (e->pid != pid || e->fd != fd) continue;
+        int space = 64 - (int)e->acc_n;
+        int take = len < space ? len : space;
+        if (take > 0 && nofault_read_p(e->acc + e->acc_n, ubuf, take) == 0)
+            e->acc_n += (u32_t)take;
+        if (e->acc_n == 64 && e->nsamp < 64) {
+            for (int k = 0; k < 64; k++) out64[k] = e->acc[k];
+            *start = e->reads - 63;
+            e->nsamp++;
+            e->acc_n = 0;
+            ready = 1;
+        }
+        break;
+    }
+    bw_lock_r();
+    return ready;
 }
 static void fd_del(u32_t pid, int fd) {
     bw_lock_a();
@@ -257,7 +276,7 @@ static void fd_table_clear(void) {
     bw_lock_a();
     for (int i = 0; i < FD_TABLE_N; i++) {
         fd_table[i].pid = 0; fd_table[i].fd = 0;
-        fd_table[i].reads = 0; fd_table[i].nsamp = 0;
+        fd_table[i].reads = 0; fd_table[i].nsamp = 0; fd_table[i].acc_n = 0;
     }
     bw_lock_r();
 }
@@ -460,8 +479,8 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             for (int i = 0; i < PAYLOAD - 8 && path[i]; i++) d[8 + i] = path[i];
             evt_put(BW_READ, d, PAYLOAD);
 
-            /* /proc/self/maps 缓冲采样：每 512 字节取 24B，最多 64 条 */
-            if (nsamp) {
+            /* /proc/self/maps 连续 64B 块采样（最多 64 条 = 4KB 原文） */
+            {
                 const char *want = "/proc/self/maps";
                 int eq = 1;
                 for (int i = 0; want[i]; i++)
@@ -469,11 +488,12 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                 if (eq && path[15] == 0) {
                     char s[PAYLOAD];
                     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
-                    *(int *)&s[0] = fd;
-                    *(int *)&s[4] = (int)sysarg(a, 2);
-                    *(int *)&s[8] = (int)reads;
-                    if (sample_buf(s + 12, (const void *)sysarg(a, 1), 24)) {
-                        for (int i = 0; i < 50 && path[i]; i++) s[36 + i] = path[i];
+                    ulong_t start = 0;
+                    if (fd_acc_sample(pid, fd, (const void *)sysarg(a, 1),
+                                      (int)sysarg(a, 2), s + 16, &start)) {
+                        *(int *)&s[0] = fd;
+                        *(int *)&s[4] = (int)sysarg(a, 2);
+                        *(ulong_t *)&s[8] = start;
                         evt_put(BW_READS, s, PAYLOAD);
                     }
                 }
@@ -696,7 +716,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.6.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.6.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -713,12 +733,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.6.1-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.6.2-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.6.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.6.2 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
