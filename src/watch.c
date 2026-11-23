@@ -1,4 +1,4 @@
-/* kpm-monitor v4.6.3 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
+/* kpm-monitor v4.6.4 — App 生命周期 syscall 监视器：二进制环形缓冲 + fd→路径追踪 + CTL 目标门控
  *
  * 阶段1 扩展（2026-11-23）：
  *   - 事件 64B→128B（data 88B，路径不再 23 字符截断），ring 1024→4096
@@ -237,7 +237,8 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
     bw_lock_r();
 }
 /* /proc/self/maps 连续采样：把每次 read 的字节累加成 64B 块再发一条事件。
- * 上限 640 条 = 40KB 连续 maps 原文；nofault 读取，不受 NUL 影响。 */
+ * 上限 2048 条 = 128KB 连续 maps 原文；nofault 读取，不受 NUL 影响。 *
+ * 注意：上限必须覆盖整个扫描周期，否则早期样本会被后续事件从 ring 挤出。 */
 static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
                          char *out64, ulong_t *start) {
     int ready = 0;
@@ -251,7 +252,7 @@ static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
         int take = len < space ? len : space;
         if (take > 0 && nofault_read_p(e->acc + e->acc_n, ubuf, take) == 0)
             e->acc_n += (u32_t)take;
-        if (e->acc_n == 64 && e->nsamp < 640) {
+        if (e->acc_n == 64 && e->nsamp < 2048) {
             for (int k = 0; k < 64; k++) out64[k] = e->acc[k];
             *start = e->reads - 63;
             e->nsamp++;
@@ -716,7 +717,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.6.3 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.6.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -733,12 +734,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.6.3-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.6.4-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.6.3 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.6.4 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
