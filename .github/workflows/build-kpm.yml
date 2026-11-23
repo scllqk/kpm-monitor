@@ -40,8 +40,16 @@ jobs:
           strings -a bbw.kpm | grep -q "bangbang-watch"
           aarch64-none-elf-nm bbw.kpm | grep -q "kpm_initcall"
           aarch64-none-elf-nm bbw.kpm | grep -q "bbw_install"
-          echo "--- undefined symbols (expected: none) ---"
+          echo "--- undefined symbols (resolved by KP at load) ---"
           aarch64-none-elf-nm bbw.kpm | grep ' U ' || true
+          ALLOW="compat_copy_to_user compat_strncpy_from_user hook_wrap kallsyms_lookup_name kf_strlen printk sp_el0_is_current sp_el0_is_thread_info task_in_thread_info_offset thread_info_in_task thread_size unhook"
+          aarch64-none-elf-nm bbw.kpm | awk '$2=="U" {print $3}' | sort -u > /tmp/bbw-u.txt
+          while read -r s; do
+            case " $ALLOW " in
+              *" $s "*) ;;
+              *) echo "UNEXPECTED UNRESOLVED SYMBOL: $s"; exit 1 ;;
+            esac
+          done < /tmp/bbw-u.txt
           echo SMOKE-OK
 
       - name: Upload artifact
