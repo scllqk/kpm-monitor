@@ -1,7 +1,8 @@
-/* bbw v4.4.1 — 二进制环形缓冲事件流 + comm 标签 + 魔法路径读取通道
+/* bbw v4.4.2 — 二进制环形缓冲事件流 + comm 标签 + 魔法路径读取通道
  *
  * 相对 v4.3 的修复（依据真机 4.4.302 / 4.19.325 kallsyms 实测）：
- *   0. v4.4.1：comm 偏移兼容 "swapper/N"；copy_to_user 回退；init 汇总日志
+ *   0. v4.4.2：修回退符号名重复前缀（__arm64_sys_sys_openat），4.19 实测修前 15 hook 全 miss
+ *   0a. v4.4.1：comm 偏移兼容 "swapper/N"；copy_to_user 回退；init 汇总日志
  *   1. 符号兼容：4.4 导出 sys_*、4.19+ 导出 __arm64_sys_*，resolve_sys() 自动回退
  *   2. dedup：全临界区加锁 + seq 校验，修环形覆盖后吞事件 / 撕裂槽越界写
  *   3. 路径过滤恢复子串语义（v4.3 的前缀匹配漏掉 /vendor/.../libfrida*.so）
@@ -91,16 +92,20 @@ static ulong_t *jiffies_p = 0;
 static int comm_off = -1;
 static int compat_arm64 = 0;   /* 本次走 __arm64_sys_* 回退的符号数 */
 
-/* 4.4: sys_*；4.19+: __arm64_sys_*。实测两台机完全互斥。 */
+/* 4.4: sys_*；4.19+: __arm64_sys_*。实测两台机完全互斥。
+ * 注意：ents[] 里写的是 "sys_openat" 全名，拼回退串前必须剥掉 "sys_"，
+ * 否则会得到不存在的 "__arm64_sys_sys_openat"（v4.4.1 实测 15 个全 miss）。 */
 static void *resolve_sys(const char *name) {
     void *p = (void *)kallsyms_lookup_name(name);
     if (p) return p;
+    const char *base = name;
+    if (base[0]=='s' && base[1]=='y' && base[2]=='s' && base[3]=='_') base += 4;
     char b[64];
     const char *pre = "__arm64_sys_";
     int i = 0;
     while (pre[i] && i < (int)sizeof(b) - 1) { b[i] = pre[i]; i++; }
     int j = 0;
-    while (name[j] && i + j < (int)sizeof(b) - 1) { b[i + j] = name[j]; j++; }
+    while (base[j] && i + j < (int)sizeof(b) - 1) { b[i + j] = base[j]; j++; }
     b[i + j] = 0;
     p = (void *)kallsyms_lookup_name(b);
     if (p) compat_arm64++;
@@ -476,7 +481,7 @@ void bbw_install(void) {
     derive_comm_off();
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
 
-    pr_info("[BBW] v4.4.1 init uid=%d pid=%d c2u=%d(%s) jif=%d comm=%d arm64sys=%d",
+    pr_info("[BBW] v4.4.2 init uid=%d pid=%d c2u=%d(%s) jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", jiffies_p ? 1 : 0, comm_off, compat_arm64);
 
@@ -500,7 +505,7 @@ void bbw_install(void) {
     }
     pr_info("[BBW] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.4.1-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.4.2-init", 0);
 }
 
 void bbw_uninstall(void) {

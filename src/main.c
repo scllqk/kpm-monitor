@@ -13,14 +13,14 @@
 #include "watch.h"
 
 KPM_NAME("bangbang-watch");
-KPM_VERSION("4.4.1");
+KPM_VERSION("4.4.2");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("proj");
 KPM_DESCRIPTION("syscall monitor v4: binary ring + comm tags + magic-path drain");
 
 static long kpm_init(const char *args, const char *event,
                      void *__user reserved) {
-    pr_info("bbw v4.4.1 init");
+    pr_info("bbw v4.4.2 init");
     bbw_install();
     return 0;
 }
