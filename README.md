@@ -59,6 +59,21 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 4.4 内核导出 `sys_openat`，4.19+ 导出 `__arm64_sys_openat`，两者互斥。`resolve_sys()` 先查 `sys_*`，miss 再查 `__arm64_sys_*`；init 日志里的 `arm64sys=N` 是本次走回退的符号数。4.19 的 `__arm64_sys_*` 是 pt_regs 单参包装，所有取参统一走 `sysarg()`。`__arch_copy_to_user` / `jiffies` / `init_task` 两台机器都在。
 
+## 双内核验收基线（v4.6.0 实测，2026-11-23）
+
+| 项 | 4.19.325-perf-Mystic-Kona（8T, .169） | 4.4.302-LK+（MI6, .132） |
+|---|---|---|
+| 内核 ABI | `__arm64_sys_*`，`regs=1 arm64sys=23` | `sys_*`，`regs=0 arm64sys=0` |
+| hook 汇总 | `found=21 miss=0 installed=21` | `found=20 miss=1 installed=20` |
+| 唯一 miss | 无 | `sys_statx`——4.4 内核没有 statx（4.11 才引入），属预期，不算失败 |
+| 加载错误 | 无 `KP E` / `resolve fail` | 无 `KP E` / `hook fail`（旧日志里的 `bangbang-watch` unload 是改名前的历史） |
+| dump | 445×128B，`magic=1 readhit=15` | 25×128B，`magic=2 readhit=7` |
+| 新事件 | READ / CLOSE / SENDTO / EXIT 等解码正常 | READ / CLOSE / SENDTO / READLINK / READCH 等解码正常 |
+| fd→路径 | 需 fd 在加载后打开 | 实测 `CLOSE fd=143 /storage/emulated/0/Download/km44.bin` |
+| uid 门控 | `uid=999999` 测试只剩退出/信号类 | 同左，路径/READ 全挡掉 |
+
+门控测试完必须恢复：`uid=0` 回到"所有 App"模式，或 `uid=<目标App uid>` 继续定向采集。`copyfail` 在 4.4 上有少量非零（实测 6/7295），只要路径事件能解出即不影响取证。
+
 ## 版本
 
 - 4.6.0（2026-11-23）：改名 `kpm-monitor`，作者署名 ScllQk，中文简介；模块名/CTL 命令/魔法路径/日志前缀/产物名统一改为 `kpm-monitor`/`[KPMMON]`/`.kpmmondump`；解码器更名 `kpmmon_show.py`。
