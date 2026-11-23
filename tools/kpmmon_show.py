@@ -4,6 +4,7 @@
   python3 kpmmon_show.py events.bin [sig|path|all|trace] [uid] [trace_count]
   sig   - 信号/退出类（谁杀的，别加 uid）
   path  - 路径/文件类（App 在扫什么）
+  read  - 采样块按 (pid,fd) 拼成可读串（App 实际读到了什么内容）
   all   - 全部事件
   trace - 崩溃面包屑：目标事件前 N 个节点（N 默认为 30，第4参数可调）
           第5参数可指定目标，不填=退出/信号类；可填：
@@ -18,7 +19,8 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      6:"SOCKET", 7:"CLONE", 8:"PTRACE", 9:"KILL", 10:"TGKILL", 11:"TKILL",
      12:"EXIT_GROUP", 13:"SIGQUEUE", 14:"TGSIGQUEUE", 15:"LIFECYCLE",
      16:"READCH", 17:"CLOSE", 18:"EXIT", 19:"CONNECT", 20:"SENDTO",
-     21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE"}
+     21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
+     26:"READ_SAMPLE"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -29,12 +31,13 @@ def decode_value(typ, d):
     if typ == 17:
         fd = struct.unpack_from("<i", d)[0]
         return f"fd={fd} {d[4:].rstrip(bytes([0])).decode(errors='replace')}"
-    if typ == 25:  # MAPS_SAMPLE: fd,len,start(u64) + 64B contiguous maps chunk
+    if typ in (25, 26):  # 25=MAPS_SAMPLE 26=READ_SAMPLE: fd,len,start(u64) + 64B chunk
         fd, ln = struct.unpack_from("<ii", d)
         start = struct.unpack_from("<Q", d, 8)[0]
         raw = d[16:80]
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
-        return f"fd={fd} len={ln} maps_off={start} hex={raw.hex()} ascii={sample}"
+        tag = "maps_off" if typ == 25 else "read_seq"
+        return f"fd={fd} len={ln} {tag}={start} hex={raw.hex()} ascii={sample}"
     if typ == 23:
         fd, ln = struct.unpack_from("<ii", d)
         return f"fd={fd} len={ln} {d[8:].rstrip(bytes([0])).decode(errors='replace')}"
@@ -107,9 +110,43 @@ def main():
                 print(line(e, "*" if e[2] == c[2] else " "))
         return
 
+    if mode == "read":
+        # 按 (pid,fd) 把采样块按 seq 顺序拼成字节流，再按可打印串切分。
+        # 逐字节 read 的 64B 块里，有效字节是每次 read 写入的那 len 字节顺序排列，
+        # 拼接即还原被扫描的原文（如 /proc/self/maps 行或检测 needle）。
+        from collections import defaultdict
+        groups = defaultdict(list)
+        for ts, uid, pid, seq, typ, n, comm, val in E:
+            if typ not in (25, 26): continue
+            # val: "fd=N len=M maps_off/read_seq=S hex=<hex> ascii=..."
+            try:
+                fd = int(val.split("fd=")[1].split()[0])
+                hx = val.split("hex=")[1].split()[0]
+                groups[(pid, fd)].append((seq, bytes.fromhex(hx)))
+            except (IndexError, ValueError):
+                continue
+        for (pid, fd), chunks in sorted(groups.items()):
+            chunks.sort()
+            blob = b"".join(c for _, c in chunks)
+            # 切出可打印 ASCII 串（长度>=4）
+            runs, cur = [], bytearray()
+            for ch in blob:
+                if 32 <= ch < 127:
+                    cur.append(ch)
+                else:
+                    if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
+                    cur = bytearray()
+            if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
+            print(f"=== pid={pid} fd={fd} chunks={len(chunks)} bytes={len(blob)} ===")
+            for s in runs:
+                print("  " + s)
+        if not groups:
+            print("没有 READ_SAMPLE/MAPS_SAMPLE 事件——确认采样版已加载并复现了扫描")
+        return
+
     for e in E:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25,26): continue
         print(line(e))
 
 if __name__ == "__main__":
