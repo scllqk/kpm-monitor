@@ -76,6 +76,7 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 ## 版本
 
+- 4.6.1（2026-11-23）：新增 `MAPS_SAMPLE`（type 25）诊断事件——只对 `/proc/self/maps` 的 read 采样（前 64 次、每 512 字节一次），每条带 24B 缓冲 + fd + 读序号，用于定位保护 so 在 maps 中匹配的具体内容；限频不撑爆 ring。
 - 4.6.0（2026-11-23）：改名 `kpm-monitor`，作者署名 ScllQk，中文简介；模块名/CTL 命令/魔法路径/日志前缀/产物名统一改为 `kpm-monitor`/`[KPMMON]`/`.kpmmondump`；解码器更名 `kpmmon_show.py`。
 - 4.5.1（2026-11-23）：修 4.19 加载失败 `KP E unknown symbol: memset`——Makefile 加 `-ffreestanding -fno-builtin`；同时修 CI U 符号守卫的 awk 字段错误（原来 U 在 $1，`$2=="U"` 永远不匹配，守卫一直空跑）。
 - 4.5.0（2026-11-23，**阶段1 监测器扩展**）：事件 64B→128B（data 88B）、ring 1024→4096；CTL0 `clear` 清 ring、`uid=NNNN` 目标门控；新增 close/exit/statx/connect/sendto/getdents64/read hook；fd→路径表（openat 登记，read/close 带出路径）。21 个 hook（statx 只在 4.19 存在，4.4 自动跳过）。

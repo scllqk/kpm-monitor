@@ -18,7 +18,7 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      6:"SOCKET", 7:"CLONE", 8:"PTRACE", 9:"KILL", 10:"TGKILL", 11:"TKILL",
      12:"EXIT_GROUP", 13:"SIGQUEUE", 14:"TGSIGQUEUE", 15:"LIFECYCLE",
      16:"READCH", 17:"CLOSE", 18:"EXIT", 19:"CONNECT", 20:"SENDTO",
-     21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2"}
+     21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -29,6 +29,12 @@ def decode_value(typ, d):
     if typ == 17:
         fd = struct.unpack_from("<i", d)[0]
         return f"fd={fd} {d[4:].rstrip(bytes([0])).decode(errors='replace')}"
+    if typ == 25:  # MAPS_SAMPLE: fd,len,read_idx + 24B buffer + path
+        fd, ln, idx = struct.unpack_from("<iiI", d)
+        raw = d[12:36]
+        sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
+        path = d[36:].rstrip(b"\0").decode(errors="replace")
+        return f"fd={fd} len={ln} read#{idx} hex={raw.hex()} ascii={sample} path={path}"
     if typ == 23:
         fd, ln = struct.unpack_from("<ii", d)
         return f"fd={fd} len={ln} {d[8:].rstrip(bytes([0])).decode(errors='replace')}"
@@ -103,7 +109,7 @@ def main():
 
     for e in E:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25): continue
         print(line(e))
 
 if __name__ == "__main__":
