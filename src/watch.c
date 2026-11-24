@@ -1,5 +1,9 @@
-/* kpm-monitor v5.1.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.2.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
+ *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
+ *   取先触发者；信号/退出/CLONE_THREAD 入口限流(256/256/512)，"谁杀的"证据保留；
+ *   读回 v4.9.3 窄表(不用宽表避免慢路径回归)；移除速率门(避免误触发丢现场)。
  * v5.1.0 (2026-11-24): 4 new low-freq hooks + decoder upgrades:
  *   SIGACTION(32)/SIGALTSTACK(33)/SCHEDAFF(34)/PREAD(35) + PREAD_SAMPLE(36),
  *   pread param cap 512 + sample cap 256 (independent, no ring flood),
@@ -115,30 +119,47 @@ static u32_t evt_seq = 0;
 static u32_t target_uid = 0xFFFFFFFFu;   /* UID_SILENT 哨兵 */
 #define UID_SILENT 0xFFFFFFFFu
 
-/* ---------- v5.0.0 自动熔断（事件计数，不依赖 HZ/时钟，跨内核稳） ---------- *
- * 设 uid 布防后，累计「通过 uid 门控」的事件数（fuse_events，锁内 ++，
- * 覆盖 dedup 命中的重复事件——洪水恰恰是 dedup 一直命中、不推进 evt_seq）
- * 超过 ARM_MAX_EVT 即自动把 target_uid 打回 UID_SILENT，永久静默直到
- * 重新 uid= 布防。clear 也重置预算（新一轮采集）。
- * 目的：app 崩溃重启风暴 / 系统进程 fork-exit 洪水（信号/退出类绕过 uid
- * 门控）导致 ring 写锁 + hash 持续吃 CPU 时自动刹车。
- * 熔断检查在 evt_put 最开头，触发后零锁、零 hash 直接 return。 */
-#define ARM_MAX_EVT 200000u               /* 单次布防事件预算：20 万（u 匹配 %u） */
-static volatile u32_t fuse_events = 0;    /* 通过门控的事件数（bw_lock 内 ++） */
-static volatile int fuse_tripped = 0;     /* 熔断标志 */
-static volatile ulong_t fuse_drop = 0;    /* 熔断后累积丢弃数（诊断） */
+/* ---------- v5.2.0 双账本熔断（无时钟依赖，跨内核稳） ----------
+ * 窗口长度与防卡死用两个独立账本，任一超限即熔断：
+ *   账本A commit（落盘数）：只在实际写 ring 时 ++。预算 100 万 →
+ *     实测落盘 ~2000/s → 约 8 分钟窗口，正常重复读取(dedup 命中)不烧预算。
+ *   账本B raw（原始准入）：bw_lock 内、dedup 循环前 ++，dedup 命中也算一次。
+ *     硬顶 400 万 → 防「纯 dedup 洪水」（commit 不涨但一直拿锁+hash，
+ *     规则23 反例）：10万/s 洪水约 40s、30万/s 约 13s 熔断刹车。
+ * 触发动作：target_uid=UID_SILENT、ring 不清空、零锁零 hash 跳过；uid= 可复活。 */
+#define ARM_MAX_COMMIT 1000000u            /* 账本A 落盘预算：100 万条（u 匹配 %u） */
+#define ARM_MAX_RAW    4000000u            /* 账本B 原始准入硬顶：400 万（u） */
+static volatile u32_t fuse_commit = 0;     /* 落盘计数（写 ring 时 ++） */
+static volatile u32_t fuse_events = 0;     /* 原始准入计数（dedup 命中也算） */
+static volatile int fuse_tripped = 0;      /* 熔断标志 */
+static volatile ulong_t fuse_drop = 0;     /* 熔断后累积丢弃数（诊断） */
+
+/* 信号/退出类入口限流计数（这类事件绕过 uid 门控，是全 uid 洪水大头）。
+ * 限流只丢「超额的重复脉冲」，前若干条完整保留——"谁杀了目标"证据不丢。 */
+static volatile u32_t sig_cap_kill = 0, sig_cap_exit = 0, clone_cap_thread = 0;
+#define SIG_CAP_KILL   256u    /* KILL/TGKILL/TKILL/SIGQUEUE/TGSIGQUEUE 合计上限 */
+#define SIG_CAP_EXIT   256u    /* EXIT_GROUP/EXIT 合计上限 */
+#define CLONE_CAP_THR  512u    /* CLONE_THREAD 上限 */
+
+static inline void fuse_trip(const char *why) {
+    fuse_tripped = 1;
+    target_uid = UID_SILENT;              /* 自动回静默 */
+    pr_info("[KPMMON] FUSE TRIP %s raw=%u/%u commit=%u/%u -> silent (re-arm: uid=N)",
+            why, fuse_events, ARM_MAX_RAW, fuse_commit, ARM_MAX_COMMIT);
+}
 
 static inline int fuse_ok(void) {
     if (target_uid == UID_SILENT) return 0;   /* 默认静默 */
     if (fuse_tripped) return 0;               /* 已熔断：零锁跳过 */
-    if (fuse_events >= ARM_MAX_EVT) {
-        fuse_tripped = 1;
-        target_uid = UID_SILENT;              /* 自动回静默 */
-        pr_info("[KPMMON] FUSE TRIP events=%u budget=%u -> auto silent (re-arm: uid=N)",
-                fuse_events, ARM_MAX_EVT);
-        return 0;
-    }
+    if (fuse_commit >= ARM_MAX_COMMIT) { fuse_trip("commit"); return 0; }
+    if (fuse_events >= ARM_MAX_RAW)    { fuse_trip("raw");    return 0; }
     return 1;
+}
+
+/* 重置两个账本（clear / uid= / off / init 调用） */
+static inline void fuse_reset(void) {
+    fuse_commit = 0; fuse_events = 0; fuse_tripped = 0; fuse_drop = 0;
+    sig_cap_kill = 0; sig_cap_exit = 0; clone_cap_thread = 0;  /* v5.2: 入口限流计数一并重置 */
 }
 
 static volatile int bw_lock = 0;
@@ -280,7 +301,10 @@ static void fd_put(u32_t pid, int fd, const char *path) {
             e->pid = pid; e->fd = fd;
             e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
             __atomic_store_n(&e->done, 0, __ATOMIC_RELEASE);
-            /* v4.9.3: 只有值得采样的路径(read热路径才处理)，其余 fd 一律跳过 */
+            /* v4.9.3: 只有值得采样的路径(read热路径才处理)，其余 fd 一律跳过
+             * v5.2 注: 这里保持窄表(proc_sample_wanted)，不用 path_interesting 宽表——
+             * 后者含 /proc /sys /data/data 等前缀，会把大批无关 fd 翻成 wanted=1
+             * 走慢路径反而制造锁洪水。cat/grep 证据靠 EXECVE/OPENAT/PATH_RET 保留。 */
             __atomic_store_n(&e->wanted, (u32_t)proc_sample_wanted(path), __ATOMIC_RELEASE);
             int k = 0;
             while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
@@ -480,7 +504,7 @@ static void evt_put(u16_t type, const char *data, int len) {
     u32_t h = (len == 0) ? hash_data(data, PAYLOAD, 1) : hash_data(data, len, 0);
 
     bw_lock_a();
-    fuse_events++;   /* v5.0: 锁内计数，dedup 命中也算（洪水时 dedup 一直命中） */
+    fuse_events++;       /* v5.2 账本B: 原始准入（dedup命中也算，防纯dedup洪水） */
     for (int i = 0; i < DEDUP_SLOTS; i++) {
         if (!dedup[i].hash || dedup[i].type != type || dedup[i].hash != h) continue;
         u32_t slot = dedup[i].slot;
@@ -495,6 +519,7 @@ static void evt_put(u16_t type, const char *data, int len) {
             bbw_copy_evt(e, &ring[slot]);
             e->seq = ++evt_seq;
             e->n = n;
+            fuse_commit++;       /* v5.2 账本A: 真正落盘才计 */
             ring_head++;
             if (ring_head - ring_tail > EVT_N) {
                 ring_tail = ring_head - EVT_N; ring_drops++;
@@ -510,6 +535,7 @@ static void evt_put(u16_t type, const char *data, int len) {
     e->uid = uid;
     e->pid = getpid_p ? (u32_t)getpid_p() : 0;
     e->seq = ++evt_seq;
+    fuse_commit++;              /* v5.2 账本A: 真正落盘才计 */
     e->type = type;
     e->n = 1;
     for (int i = 0; i < PAYLOAD; i++) e->data[i] = 0;
@@ -819,6 +845,7 @@ static void on_exit(hook_fargs1_t *a, void *ud) {
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);
+    if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
     evt_put(BW_EXIT, d, 4);
 }
 static void path_ret_before(hook_local_t *local, int which, const char *b) {
@@ -1025,7 +1052,9 @@ static void on_clone(hook_fargs5_t *a, void *ud) {
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     if (flags & CLONE_THREAD) {
         /* v5.0 #5: 线程创建也记（旧版直接 return 丢掉）——检测线程诞生的
-         * 唯一 syscall 层信号。evt_put 内部 uid 门控保证只记目标 app。 */
+         * 唯一 syscall 层信号。evt_put 内部 uid 门控保证只记目标 app。
+         * v5.2: 目标 app 自己的线程风暴也需限流，前 512 条已足够看检测线程诞生。 */
+        if (++clone_cap_thread > CLONE_CAP_THR) return;
         *(ulong_t *)&d[0] = flags;
         evt_put(BW_CLONE_THREAD, d, 8);
         return;
@@ -1072,6 +1101,9 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig) {
     *(int *)&d[0] = (int)pid;
     *(int *)&d[4] = (int)tid;
     *(int *)&d[8] = (int)sig;
+    /* v5.2: 信号类绕过 uid 门控(全 uid 记)，是洪水大头。前 256 条完整保留
+     * (谁杀了目标/自杀信号的证据)，超额重复脉冲在入口就丢，不进锁+hash。 */
+    if (++sig_cap_kill > SIG_CAP_KILL) return;
     evt_put(type, d, 12);
 }
 static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1)); }
@@ -1081,6 +1113,7 @@ static void on_exit_group(hook_fargs1_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);
+    if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
     evt_put(BW_EXIT_GROUP, d, 4);
 }
 static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1)); }
@@ -1120,7 +1153,7 @@ static struct hook_ent ents[] = {
 static void ring_clear(void) {
     bw_lock_a();
     ring_head = 0; ring_tail = 0; evt_seq = 0; ring_drops = 0;
-    fuse_events = 0; fuse_tripped = 0; fuse_drop = 0;  /* v5.0: clear 重置熔断预算，避免 arm_seq 式下溢误熔断 */
+    fuse_reset();     /* v5.2: 两个门全部状态重置（规则23: clear 不能留旧基线） */
     for (int i = 0; i < DEDUP_SLOTS; i++) dedup[i].hash = 0;
     dedup_next = 0;
     dbg_readsample = 0;   /* v5.0 #3: clear 后 type26 采样计数复位，否则永久停摆 */
@@ -1146,21 +1179,20 @@ void bbw_ctl(const char *args, char *out, int outlen) {
         while (*p && *p != '=') p++;
         if (*p == '=') {
             target_uid = parse_u32(p + 1);
-            fuse_events = 0;               /* 新预算 */
-            fuse_tripped = 0;              /* 解除熔断 */
-            fuse_drop = 0;
-            pr_info("[KPMMON] ARM uid=%u budget=%u", target_uid, ARM_MAX_EVT);
+            fuse_reset();                  /* v5.2: 双账本全部状态重置（clear 无旧基线） */
+            pr_info("[KPMMON] ARM uid=%u commit_budget=%u raw_cap=%u", target_uid, ARM_MAX_COMMIT, ARM_MAX_RAW);
         }
     } else if (args && args[0] == 'o') {   /* off — 手动回静默 */
         target_uid = UID_SILENT;
-        fuse_tripped = 0;
+        fuse_reset();
         pr_info("[KPMMON] DISARM -> silent");
     } else {
         pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d",
                 evt_seq, ring_head, ring_drops,
                 target_uid == UID_SILENT ? "silent" : (target_uid ? "uid" : "all-apps"), comm_off);
-        pr_info("[KPMMON] fuse tripped=%d used=%u/%u fusedrop=%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu pread=%lu/%lu",
-                fuse_tripped, fuse_events, ARM_MAX_EVT, fuse_drop,
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu caps sig=%u exit=%u thread=%u diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu pread=%lu/%lu",
+                fuse_tripped, fuse_commit, ARM_MAX_COMMIT, fuse_events, ARM_MAX_RAW, fuse_drop,
+                sig_cap_kill, sig_cap_exit, clone_cap_thread,
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit,
                 dbg_pread_param, dbg_pread_sample);
     }
@@ -1185,7 +1217,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.1.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.2.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1202,12 +1234,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.1.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.2.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.1.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.2.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
