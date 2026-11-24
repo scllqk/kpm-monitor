@@ -22,7 +22,8 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      12:"EXIT_GROUP", 13:"SIGQUEUE", 14:"TGSIGQUEUE", 15:"LIFECYCLE",
      16:"READCH", 17:"CLOSE", 18:"EXIT", 19:"CONNECT", 20:"SENDTO",
      21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
-     26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET"}
+     26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
+     30:"PATH_RET", 31:"CLONE_THREAD"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -51,7 +52,17 @@ def decode_value(typ, d):
         path = d[16:23].rstrip(b"\0").decode(errors="replace")
         raw = d[24:88]
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
-        return f"fd={fd} len={ln} off={off} path={path!r} hex={raw.hex()} ascii={sample}"
+        hit = " <<<NEEDLE" if any(nd.encode() in raw for nd in NEEDLES) else ""
+        return f"fd={fd} len={ln} off={off} path={path!r} hex={raw.hex()} ascii={sample}{hit}"
+    if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|path(12)@13
+        ot = struct.unpack_from("<i", d)[0]
+        ret = struct.unpack_from("<q", d, 4)[0]
+        path = d[13:25].rstrip(b"\0").decode(errors="replace")
+        flag = " <== HIT(exists)" if ret == 0 else (" <== MISS(ENOENT)" if ret == -2 else "")
+        return f"{T.get(ot,'?')}({ot}) ret={ret} path={path!r}{flag}"
+    if typ == 31:  # CLONE_THREAD: flags(8)
+        fl = struct.unpack_from("<Q", d)[0]
+        return f"flags=0x{fl:x} (CLONE_THREAD)"
     if typ == 28:  # DIRENT: fd(4)|pid(4)|d_name(40)@8
         fd, dp = struct.unpack_from("<ii", d)
         name = d[8:48].rstrip(b"\0").decode(errors="replace")
@@ -217,7 +228,7 @@ def main():
 
     for e in E:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25,26,27,28,29): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25,26,27,28,29,30,31): continue
         print(line(e))
 
 if __name__ == "__main__":

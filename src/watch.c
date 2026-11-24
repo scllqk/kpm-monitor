@@ -1,5 +1,9 @@
-/* kpm-monitor v4.9.5 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.0.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v5.0.0 (2026-11-24): auto-fuse + collection fixes:
+ *   auto-fuse 20万 events per arm; PROC_READ big-read chunked (TracerPid
+ *   zero-hit root cause); PTRACE_RET TRACEME-only; clear resets sample cap;
+ *   path hooks after-record ret; clone thread events; CTL off/fuse status.
  * v4.9.5（2026-11-24）：默认完全静默——未设 uid 一个事件都不记；设 uid 后才捕获。
  * v4.9.4（2026-11-24）：默认静默——未设 uid 只记信号/退出，路径/读/DIRENT 不记；
  *   uid=0 恢复全 app 模式，uid=NNNN 只监控目标。避免加载即全量抓导致卡死。
@@ -63,7 +67,9 @@ enum {
     BW_EXIT_GROUP, BW_SIGQUEUE, BW_TGSIGQUEUE, BW_LIFECYCLE, BW_READCH,
     BW_CLOSE = 17, BW_EXIT, BW_CONNECT, BW_SENDTO, BW_GETDENTS, BW_STATX,
     BW_READ, BW_OPENAT2, BW_READS = 25, BW_READ_SAMPLE = 26,
-    BW_PROC_READ = 27, BW_DIRENT = 28, BW_PTRACE_RET = 29
+    BW_PROC_READ = 27, BW_DIRENT = 28, BW_PTRACE_RET = 29,
+    BW_PATH_RET = 30,  /* v5.0 #4: 路径类 syscall 的返回值（检测是否命中） */
+    BW_CLONE_THREAD = 31  /* v5.0 #5: 线程创建（CLONE_THREAD），看检测线程诞生 */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -97,6 +103,32 @@ static u32_t evt_seq = 0;
  * 用 uid=0 显式恢复旧「所有 app」模式；用 uid=NNNN 只监控目标 app。 */
 static u32_t target_uid = 0xFFFFFFFFu;   /* UID_SILENT 哨兵 */
 #define UID_SILENT 0xFFFFFFFFu
+
+/* ---------- v5.0.0 自动熔断（事件计数，不依赖 HZ/时钟，跨内核稳） ---------- *
+ * 设 uid 布防后，累计「通过 uid 门控」的事件数（fuse_events，锁内 ++，
+ * 覆盖 dedup 命中的重复事件——洪水恰恰是 dedup 一直命中、不推进 evt_seq）
+ * 超过 ARM_MAX_EVT 即自动把 target_uid 打回 UID_SILENT，永久静默直到
+ * 重新 uid= 布防。clear 也重置预算（新一轮采集）。
+ * 目的：app 崩溃重启风暴 / 系统进程 fork-exit 洪水（信号/退出类绕过 uid
+ * 门控）导致 ring 写锁 + hash 持续吃 CPU 时自动刹车。
+ * 熔断检查在 evt_put 最开头，触发后零锁、零 hash 直接 return。 */
+#define ARM_MAX_EVT 200000UL              /* 单次布防事件预算：20 万 */
+static volatile u32_t fuse_events = 0;    /* 通过门控的事件数（bw_lock 内 ++） */
+static volatile int fuse_tripped = 0;     /* 熔断标志 */
+static volatile ulong_t fuse_drop = 0;    /* 熔断后累积丢弃数（诊断） */
+
+static inline int fuse_ok(void) {
+    if (target_uid == UID_SILENT) return 0;   /* 默认静默 */
+    if (fuse_tripped) return 0;               /* 已熔断：零锁跳过 */
+    if (fuse_events >= ARM_MAX_EVT) {
+        fuse_tripped = 1;
+        target_uid = UID_SILENT;              /* 自动回静默 */
+        pr_info("[KPMMON] FUSE TRIP events=%u budget=%u -> auto silent (re-arm: uid=N)",
+                fuse_events, ARM_MAX_EVT);
+        return 0;
+    }
+    return 1;
+}
 
 static volatile int bw_lock = 0;
 static inline void bw_lock_a(void) {
@@ -429,11 +461,13 @@ static int uid_wanted(u32_t uid, u16_t type) {
 }
 
 static void evt_put(u16_t type, const char *data, int len) {
+    if (!fuse_ok()) { fuse_drop++; return; }   /* v5.0: 熔断/静默 零锁跳过 */
     u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
     if (!uid_wanted(uid, type)) return;
     u32_t h = (len == 0) ? hash_data(data, PAYLOAD, 1) : hash_data(data, len, 0);
 
     bw_lock_a();
+    fuse_events++;   /* v5.0: 锁内计数，dedup 命中也算（洪水时 dedup 一直命中） */
     for (int i = 0; i < DEDUP_SLOTS; i++) {
         if (!dedup[i].hash || dedup[i].type != type || dedup[i].hash != h) continue;
         u32_t slot = dedup[i].slot;
@@ -718,6 +752,31 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
     if (n <= 0 || !nofault_read_p) return;
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int fd = (int)a->local.data1;
+    const char *pp = (const char *)&a->local.data2;  /* path 前 7 字符 */
+
+    /* v5.0 #1 修复：大块 read（如 read(fd,buf,4096) 读整个 status/net/tcp）
+     * 不再只取前 64B——按 64B 分块发出，最多 4 块（256B，覆盖 TracerPid/
+     * 端口行）。重复内容由 evt_put 的 dedup 合并，块偏移写 off 字段。
+     * 这是 PROC_READ 一直零命中的根因：真实 app 是大块读，旧逻辑只采前 64B
+     * 且逐字节累加，TracerPid 在 64B 之后永远读不到。 */
+    if (n >= 64) {
+        int blocks = (int)(n / 64);
+        if (blocks > 4) blocks = 4;
+        for (int b = 0; b < blocks; b++) {
+            char s[PAYLOAD];
+            for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
+            if (nofault_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
+                continue;
+            *(int *)&s[0] = fd;
+            *(int *)&s[4] = 64;
+            *(ulong_t *)&s[8] = (ulong_t)(b * 64);   /* 块偏移 */
+            for (int i = 0; i < 7 && pp[i]; i++) s[16 + i] = pp[i];
+            evt_put(BW_PROC_READ, s, PAYLOAD);
+        }
+        return;
+    }
+
+    /* 小 read（逐字节/短读）：保留跨调用累加，64 次成连续 64B */
     ulong_t off = 0;  /* sample sequence no. */
     char s[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
@@ -726,7 +785,6 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
         *(int *)&s[0] = fd;
         *(int *)&s[4] = (int)n;
         *(ulong_t *)&s[8] = off;
-        const char *pp = (const char *)&a->local.data2;  /* path 前 7 字符 */
         for (int i = 0; i < 7 && pp[i]; i++) s[16 + i] = pp[i];
         evt_put(BW_PROC_READ, s, PAYLOAD);
     }
@@ -750,12 +808,32 @@ static void on_exit(hook_fargs1_t *a, void *ud) {
     *(int *)&d[0] = (int)sysarg(a, 0);
     evt_put(BW_EXIT, d, 4);
 }
+static void path_ret_before(hook_local_t *local, int which, const char *b) {
+    /* which = BW_* 事件类型；路径存 local.data2..7 (48B) 供 after 带出 */
+    local->data0 = (ulong_t)which;
+    char *p = (char *)&local->data2;
+    for (int i = 0; i < 48; i++) p[i] = 0;
+    for (int i = 0; i < 47 && b[i]; i++) p[i] = b[i];
+}
+static void path_ret_after(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    if (!a->local.data0) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)a->local.data0;       /* 原 syscall 类型 */
+    *(long *)&d[4] = (long)a->ret;             /* 返回值：0=命中/存在, -ENOENT=不存在 */
+    const char *p = (const char *)&a->local.data2;
+    for (int i = 0; i < 12 && p[i]; i++) d[13 + i] = p[i];   /* path 前 12B */
+    evt_put(BW_PATH_RET, d, PAYLOAD);
+}
+
 static void on_statx(hook_fargs5_t *a, void *ud) {
     (void)ud;
+    a->local.data0 = 0;   /* 无条件清零，防 after 误触发（skill 坑） */
     char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
     b[95] = 0;
-    if (path_interesting(b)) evt_put(BW_STATX, b, 0);
+    if (path_interesting(b)) { evt_put(BW_STATX, b, 0); path_ret_before(&a->local, BW_STATX, b); }
 }
 static void on_connect(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -817,19 +895,19 @@ static void on_getdents_after(hook_fargs3_t *a, void *ud) {
     }
 }
 static void on_readlinkat(hook_fargs4_t *a, void *ud) {
-    (void)ud; char b[96];
+    (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) evt_put(BW_READLINKAT, b, 0);
+    b[95] = 0; if (path_interesting(b)) { evt_put(BW_READLINKAT, b, 0); path_ret_before(&a->local, BW_READLINKAT, b); }
 }
 static void on_faccessat(hook_fargs3_t *a, void *ud) {
-    (void)ud; char b[96];
+    (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) evt_put(BW_FACCESSAT, b, 0);
+    b[95] = 0; if (path_interesting(b)) { evt_put(BW_FACCESSAT, b, 0); path_ret_before(&a->local, BW_FACCESSAT, b); }
 }
 static void on_fstatat(hook_fargs4_t *a, void *ud) {
-    (void)ud; char b[96];
+    (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) evt_put(BW_FSTATAT, b, 0);
+    b[95] = 0; if (path_interesting(b)) { evt_put(BW_FSTATAT, b, 0); path_ret_before(&a->local, BW_FSTATAT, b); }
 }
 static void on_execve(hook_fargs3_t *a, void *ud) {
     (void)ud; char b[96];
@@ -847,10 +925,17 @@ static void on_socket(hook_fargs3_t *a, void *ud) {
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    if (sysarg(a, 0) & CLONE_THREAD) return;
+    ulong_t flags = sysarg(a, 0);
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(ulong_t *)&d[0] = sysarg(a, 0);
+    if (flags & CLONE_THREAD) {
+        /* v5.0 #5: 线程创建也记（旧版直接 return 丢掉）——检测线程诞生的
+         * 唯一 syscall 层信号。evt_put 内部 uid 门控保证只记目标 app。 */
+        *(ulong_t *)&d[0] = flags;
+        evt_put(BW_CLONE_THREAD, d, 8);
+        return;
+    }
+    *(ulong_t *)&d[0] = flags;
     evt_put(BW_CLONE_PROC, d, 8);
 }
 static void on_ptrace(hook_fargs4_t *a, void *ud) {
@@ -869,14 +954,18 @@ static void on_ptrace(hook_fargs4_t *a, void *ud) {
     evt_put(BW_PTRACE, d, PAYLOAD);
     a->local.data0 = (ulong_t)req;    /* after 用 */
 }
-/* ptrace after: ret=-1 且 TRACEME = 进程内反调试自检命中 */
+/* ptrace after: v5.0 #2 — 只记 TRACEME(0) 的返回值（进程内反调试自检）。
+ * 滤掉 xcrash dumper 的 GETFPREGS/PEEKTEXT/SETFPREGS 等崩溃取证噪声——
+ * 那些是「进程已崩→dumper 起来 dump」的结果，不是检测信号，且淹没有效事件。 */
 static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
     (void)ud;
+    long req = (long)a->local.data0;
+    if (req != 0) return;                      /* 只保留 TRACEME */
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)a->local.data0;    /* request */
-    *(long *)&d[4] = (long)a->ret;          /* 返回值 */
-    const char *nm = ptrace_req_name((long)a->local.data0);
+    *(int *)&d[0] = (int)req;                  /* request */
+    *(long *)&d[4] = (long)a->ret;             /* 返回值 */
+    const char *nm = ptrace_req_name(req);
     int k = 12;
     for (int i = 0; nm[i] && k < PAYLOAD-1; i++) d[k++] = nm[i];
     d[k] = 0;
@@ -909,13 +998,13 @@ static struct hook_ent ents[] = {
     {"sys_read", 3, on_read, on_read_after, 0, 0},
     {"sys_close", 1, on_close, 0, 0, 0},
     {"sys_exit", 1, on_exit, 0, 0, 0},
-    {"sys_statx", 5, on_statx, 0, 0, 0},
+    {"sys_statx", 5, on_statx, path_ret_after, 0, 0},
     {"sys_connect", 3, on_connect, 0, 0, 0},
     {"sys_sendto", 6, on_sendto, 0, 0, 0},
     {"sys_getdents64", 3, on_getdents, on_getdents_after, 0, 0},
-    {"sys_readlinkat", 4, on_readlinkat, 0, 0},
-    {"sys_faccessat", 3, on_faccessat, 0, 0},
-    {"sys_newfstatat", 4, on_fstatat, 0, 0},
+    {"sys_readlinkat", 4, on_readlinkat, path_ret_after, 0, 0},
+    {"sys_faccessat", 3, on_faccessat, path_ret_after, 0, 0},
+    {"sys_newfstatat", 4, on_fstatat, path_ret_after, 0, 0},
     {"sys_execve", 3, on_execve, 0, 0},
     {"sys_socket", 3, on_socket, 0, 0},
     {"sys_clone", 5, on_clone, 0, 0},
@@ -932,8 +1021,10 @@ static struct hook_ent ents[] = {
 static void ring_clear(void) {
     bw_lock_a();
     ring_head = 0; ring_tail = 0; evt_seq = 0; ring_drops = 0;
+    fuse_events = 0; fuse_tripped = 0; fuse_drop = 0;  /* v5.0: clear 重置熔断预算，避免 arm_seq 式下溢误熔断 */
     for (int i = 0; i < DEDUP_SLOTS; i++) dedup[i].hash = 0;
     dedup_next = 0;
+    dbg_readsample = 0;   /* v5.0 #3: clear 后 type26 采样计数复位，否则永久停摆 */
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();
@@ -949,16 +1040,26 @@ void bbw_ctl(const char *args, char *out, int outlen) {
     if (args && args[0] == 'c') {          /* clear */
         ring_clear();
         pr_info("[KPMMON] ring cleared");
-    } else if (args && args[0] == 'u') {   /* uid=NNNN */
+    } else if (args && args[0] == 'u') {   /* uid=NNNN — 布防，重置熔断基线 */
         const char *p = args;
         while (*p && *p != '=') p++;
-        if (*p == '=') { target_uid = parse_u32(p + 1);
-            pr_info("[KPMMON] target uid=%u", target_uid); }
+        if (*p == '=') {
+            target_uid = parse_u32(p + 1);
+            fuse_events = 0;               /* 新预算 */
+            fuse_tripped = 0;              /* 解除熔断 */
+            fuse_drop = 0;
+            pr_info("[KPMMON] ARM uid=%u budget=%u", target_uid, ARM_MAX_EVT);
+        }
+    } else if (args && args[0] == 'o') {   /* off — 手动回静默 */
+        target_uid = UID_SILENT;
+        fuse_tripped = 0;
+        pr_info("[KPMMON] DISARM -> silent");
     } else {
         pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d",
                 evt_seq, ring_head, ring_drops,
                 target_uid == UID_SILENT ? "silent" : (target_uid ? "uid" : "all-apps"), comm_off);
-        pr_info("[KPMMON] diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu",
+        pr_info("[KPMMON] fuse tripped=%d used=%u/%u fusedrop=%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu",
+                fuse_tripped, fuse_events, ARM_MAX_EVT, fuse_drop,
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit);
     }
     if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
@@ -982,7 +1083,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.9.5 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.0.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -999,12 +1100,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.9.5-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.0.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.9.5 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.0.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
