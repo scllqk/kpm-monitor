@@ -13,14 +13,14 @@
 #include "watch.h"
 
 KPM_NAME("kpm-monitor");
-KPM_VERSION("4.9.3");
+KPM_VERSION("4.9.4");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("ScllQk");
 KPM_DESCRIPTION("App syscall 监视器：路径/fd/网络/信号事件、maps 读取采样、崩溃倒推（只读不改）");
 
 static long kpm_init(const char *args, const char *event,
                      void *__user reserved) {
-    pr_info("kpm-monitor v4.9.3 init");
+    pr_info("kpm-monitor v4.9.4 init");
     bbw_install();
     return 0;
 }

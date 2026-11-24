@@ -1,5 +1,7 @@
-/* kpm-monitor v4.9.3 — App syscall 监视器（bbw式无锁降载） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v4.9.4 — App syscall 监视器（默认静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v4.9.4（2026-11-24）：默认静默——未设 uid 只记信号/退出，路径/读/DIRENT 不记；
+ *   uid=0 恢复全 app 模式，uid=NNNN 只监控目标。避免加载即全量抓导致卡死。
  * v4.9.3（2026-11-24）：回归 bbw 哲学——read 只处理关心的 fd(wanted标记，openat时按
  *   路径决定)，不关心的 socket/so/apk fd 从第一次 read 就零锁 return；配合熔断。
  * v4.9.2（2026-11-24）：无锁快速路径——熔断 fd 的 read 零锁跳过(9万次/秒->0)，
@@ -90,7 +92,10 @@ static ulong_t ring_drops = 0;
 static u32_t evt_seq = 0;
 
 /* 目标 uid（CTL0 uid=NNNN 下发；0 = 沿用原 uid>10000 门槛） */
-static u32_t target_uid = 0;
+/* v4.9.4 默认静默：未设 uid 时不记路径/读/DIRENT，只记信号/退出类。
+ * 用 uid=0 显式恢复旧「所有 app」模式；用 uid=NNNN 只监控目标 app。 */
+static u32_t target_uid = 0xFFFFFFFFu;   /* UID_SILENT 哨兵 */
+#define UID_SILENT 0xFFFFFFFFu
 
 static volatile int bw_lock = 0;
 static inline void bw_lock_a(void) {
@@ -409,6 +414,7 @@ static u32_t hash_data(const char *d, int len, int nul_term) {
 static int uid_wanted(u32_t uid, u16_t type) {
     int sig_or_exit = (type >= BW_SIG_FIRST && type <= BW_SIG_LAST) ||
                       type == BW_EXIT_GROUP || type == BW_EXIT || type == BW_LIFECYCLE;
+    if (target_uid == UID_SILENT) return sig_or_exit;  /* 默认静默：只记信号/退出 */
     if (target_uid) return (uid == target_uid) || sig_or_exit;
     switch (type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
@@ -948,8 +954,9 @@ void bbw_ctl(const char *args, char *out, int outlen) {
         if (*p == '=') { target_uid = parse_u32(p + 1);
             pr_info("[KPMMON] target uid=%u", target_uid); }
     } else {
-        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%u comm=%d",
-                evt_seq, ring_head, ring_drops, target_uid, comm_off);
+        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d",
+                evt_seq, ring_head, ring_drops,
+                target_uid == UID_SILENT ? "silent" : (target_uid ? "uid" : "all-apps"), comm_off);
         pr_info("[KPMMON] diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu",
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit);
     }
@@ -974,7 +981,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v4.9.3 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v4.9.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -991,12 +998,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v4.9.3-init", 0);
+    evt_put(BW_LIFECYCLE, "v4.9.4-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v4.9.3 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v4.9.4 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
