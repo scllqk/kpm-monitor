@@ -79,6 +79,9 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 ## 版本
 
+- 5.0.0（2026-11-24，**熔断 + 采集修复**）：① 自动熔断——单次布防（uid=NNNN）累计 20 万事件自动回静默，防 app 崩溃重启风暴/信号洪水把 seq 冲到百万级拖垮内核；CTL 新增 `off` 手动静默、status 显示 fuse 状态。② PROC_READ 大块 read 按 64B 分块采样（修真实 app 大块读 status/net/tcp 时 TracerPid 一直采不到的根因，旧逻辑只取前 64B）。③ PTRACE_RET 只记 TRACEME（滤掉 xcrash dumper 的 REGSET/PEEKTEXT 噪声）。④ `clear` 复位 type26 采样计数。⑤ 路径 hook（faccessat/statx/fstatat/readlinkat）新增 after 记录返回值（type 30 PATH_RET，能判断检测是否命中：`ret=-2` ENOENT=未命中）。⑥ 线程创建事件（type 31 CLONE_THREAD）。解码器同步 type 30/31 + PROC_READ needle 标注。
+- 4.9.5（2026-11-24）：默认完全静默——未设 uid 一个事件都不记；`uid=0` 全 app、`uid=NNNN` 只监控目标。
+- 4.9.0（2026-11-23）：内容级侦察——PROC_READ(27)/DIRENT(28)/PTRACE_RET(29)，read/getdents/ptrace after 采样真实内容。
 - 4.8.2（2026-11-23）：独立短读采样表 `rs_table`（512 条）——v4.8.1 依赖 fd_table 建条目，实测 fdreg=11215 远超容量 1024、8 槽线性探测全满，私有 fd（fd=130，逐字节读 1132 次）建不成条目导致 type 26 零触发；本版按 (pid,fd) 独立累加，与路径登记解耦。
 - 4.8.1（2026-11-23）：修 v4.8.0 漏采私有 fd——`fd_acc_sample` 现在为未登记路径的 fd 动态建采样条目（`create` 参数），真机验证抓到 `fd=126` 的 1092 次短读内容。
 - 4.8.0（2026-11-23）：通用 READ 短读采样（type 26, `BW_READ_SAMPLE`）——对所有 `len<=8` 的 read 按 (pid,fd) 累加 64B 块（不依赖 fd 是否有路径，覆盖 pid 6980 读 `fd=126` 这类未登记路径的私有 fd）；独立于 MAPS_SAMPLE 的 2048 上限，本类 cap 512 条防挤爆 ring。解码器加 `read` mode 把采样块按 (pid,fd) 拼成可读串，还原被扫描的 needle/映射行。注：KILL_SITE（v4.7.0）已回退——它只能抓到 bionic abort 的 svc 通用路径，定位不到用户态判决点。
