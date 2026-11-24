@@ -1,5 +1,9 @@
-/* kpm-monitor v5.0.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.1.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v5.1.0 (2026-11-24): 4 new low-freq hooks + decoder upgrades:
+ *   SIGACTION(32)/SIGALTSTACK(33)/SCHEDAFF(34)/PREAD(35) + PREAD_SAMPLE(36),
+ *   pread param cap 512 + sample cap 256 (independent, no ring flood),
+ *   statx mask via PATH_RET.d30 (anti-tamper), socket/connect decoder.
  * v5.0.0 (2026-11-24): auto-fuse + collection fixes:
  *   auto-fuse 20万 events per arm; PROC_READ big-read chunked (TracerPid
  *   zero-hit root cause); PTRACE_RET TRACEME-only; clear resets sample cap;
@@ -69,10 +73,17 @@ enum {
     BW_READ, BW_OPENAT2, BW_READS = 25, BW_READ_SAMPLE = 26,
     BW_PROC_READ = 27, BW_DIRENT = 28, BW_PTRACE_RET = 29,
     BW_PATH_RET = 30,  /* v5.0 #4: 路径类 syscall 的返回值（检测是否命中） */
-    BW_CLONE_THREAD = 31  /* v5.0 #5: 线程创建（CLONE_THREAD），看检测线程诞生 */
+    BW_CLONE_THREAD = 31,  /* v5.0 #5: 线程创建（CLONE_THREAD），看检测线程诞生 */
+    BW_SIGACTION = 32,     /* v5.1: rt_sigaction — 自杀/崩溃 handler 安装（前置准备） */
+    BW_SIGALTSTACK = 33,   /* v5.1: sigaltstack — xcrash 备用信号栈特征 */
+    BW_SCHEDAFF = 34,      /* v5.1: sched_getaffinity — 反调试/反模拟器查 CPU 拓扑 */
+    BW_PREAD = 35,         /* v5.1: pread64 参数（fd/count/offset） */
+    BW_PREAD_SAMPLE = 36   /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
+#define BW_PREAD_SAMPLE_CAP 256   /* v5.1: pread 采样独立 cap，256 块=16KB，不挤爆 ring */
+#define BW_PREAD_PARAM_CAP 512    /* v5.1: pread 参数事件 cap，防定点重复读耗光全局预算 */
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
 
@@ -112,7 +123,7 @@ static u32_t target_uid = 0xFFFFFFFFu;   /* UID_SILENT 哨兵 */
  * 目的：app 崩溃重启风暴 / 系统进程 fork-exit 洪水（信号/退出类绕过 uid
  * 门控）导致 ring 写锁 + hash 持续吃 CPU 时自动刹车。
  * 熔断检查在 evt_put 最开头，触发后零锁、零 hash 直接 return。 */
-#define ARM_MAX_EVT 200000UL              /* 单次布防事件预算：20 万 */
+#define ARM_MAX_EVT 200000u               /* 单次布防事件预算：20 万（u 匹配 %u） */
 static volatile u32_t fuse_events = 0;    /* 通过门控的事件数（bw_lock 内 ++） */
 static volatile int fuse_tripped = 0;     /* 熔断标志 */
 static volatile ulong_t fuse_drop = 0;    /* 熔断后累积丢弃数（诊断） */
@@ -427,6 +438,8 @@ static struct { u16_t type; u32_t hash; u32_t slot; u32_t seq; } dedup[DEDUP_SLO
 static int dedup_next = 0;
 static ulong_t dbg_openat = 0, dbg_copyfail = 0, dbg_magic = 0;
 static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
+static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap，clear 复位） */
+static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
 
 static void dedup_invalidate_slot(u32_t slot) {
     for (int i = 0; i < DEDUP_SLOTS; i++)
@@ -824,6 +837,8 @@ static void path_ret_after(hook_fargs4_t *a, void *ud) {
     *(long *)&d[4] = (long)a->ret;             /* 返回值：0=命中/存在, -ENOENT=不存在 */
     const char *p = (const char *)&a->local.data2;
     for (int i = 0; i < 12 && p[i]; i++) d[13 + i] = p[i];   /* path 前 12B */
+    if ((int)a->local.data0 == BW_STATX)                    /* v5.1: statx mask 塞进空闲 d[30] */
+        *(int *)&d[30] = (int)a->local.data1;
     evt_put(BW_PATH_RET, d, PAYLOAD);
 }
 
@@ -833,7 +848,11 @@ static void on_statx(hook_fargs5_t *a, void *ud) {
     char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
     b[95] = 0;
-    if (path_interesting(b)) { evt_put(BW_STATX, b, 0); path_ret_before(&a->local, BW_STATX, b); }
+    if (path_interesting(b)) {
+        evt_put(BW_STATX, b, 0);
+        path_ret_before(&a->local, BW_STATX, b);
+        a->local.data1 = sysarg(a, 2);   /* statx mask → after 带出 */
+    }
 }
 static void on_connect(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -921,6 +940,82 @@ static void on_socket(hook_fargs3_t *a, void *ud) {
     *(int *)&d[4] = (int)sysarg(a, 1);
     *(int *)&d[8] = (int)sysarg(a, 2);
     evt_put(BW_SOCKET, d, 12);
+}
+/* ===== v5.1 新增：自杀前置准备 / 反调试拓扑 / 完整性校验读 =====
+ * 全部只记 syscall 参数、不 nofault 读用户 buffer——避免内容采样洪水，
+ * 保证与"只监视不干扰、不影响设备"的初衷一致。 */
+static void on_sigaction(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    /* rt_sigaction(int sig, const struct sigaction *act, ..., size_t sigsetsize)
+     * 只记 sig + act 指针是否为 NULL（非 NULL=安装 handler，自杀/崩溃前置准备） */
+    *(int *)&d[0] = (int)sysarg(a, 0);              /* signum */
+    *(ulong_t *)&d[8] = sysarg(a, 1);               /* act 指针（0=仅查询） */
+    evt_put(BW_SIGACTION, d, 16);
+}
+static void on_sigaltstack(hook_fargs2_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    /* sigaltstack(const stack_t *ss, stack_t *old_ss) — 只记 ss 指针
+     * xcrash 装备用信号栈会调这里；ss!=0 = 启用 */
+    *(ulong_t *)&d[0] = sysarg(a, 0);               /* ss 指针 */
+    evt_put(BW_SIGALTSTACK, d, 8);
+}
+static void on_schedaff(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    /* sched_getaffinity(pid, len, mask) — 只记 pid + len（CPU 位图长度）
+     * 反调试/反模拟器常查 CPU 拓扑判断是否跑在特定环境 */
+    *(int *)&d[0] = (int)sysarg(a, 0);              /* pid */
+    *(int *)&d[4] = (int)sysarg(a, 1);              /* cpusetsize */
+    evt_put(BW_SCHEDAFF, d, 8);
+}
+static void on_pread(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    /* pread64(fd, buf, count, offset) — 记 fd/count/offset 参数 */
+    int fd = (int)sysarg(a, 0);
+    long off = (long)sysarg(a, 3);
+    *(int *)&d[0] = fd;
+    *(int *)&d[4] = (int)sysarg(a, 2);   /* count */
+    *(long *)&d[8] = off;                /* offset */
+    if (dbg_pread_param < BW_PREAD_PARAM_CAP) {
+        evt_put(BW_PREAD, d, 16);
+        dbg_pread_param++;
+    }
+    /* after 采样：存 buf 指针 + offset + fd 到 local（skill 铁律：before 无条件写全） */
+    a->local.data0 = sysarg(a, 1);       /* buf 指针 */
+    a->local.data1 = (ulong_t)fd;
+    a->local.data2 = (ulong_t)off;
+}
+/* pread after: v5.1 大块定点读采样（so/APK 完整性校验）。
+ * 一次性大块分块（不像 read 走跨调用累加），独立 cap 256，不碰 rs_table。 */
+static void on_pread_after(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    if (!a->local.data0 || !nofault_read_p) return;
+    long n = (long)a->ret;
+    if (n < 64) return;   /* 只对大块读采样，短读无侦察价值 */
+    if (dbg_pread_sample >= BW_PREAD_SAMPLE_CAP) return;
+    int fd = (int)a->local.data1;
+    long base_off = (long)a->local.data2;
+    int blocks = (int)(n / 64);
+    if (blocks > 4) blocks = 4;
+    for (int b = 0; b < blocks; b++) {
+        if (dbg_pread_sample >= BW_PREAD_SAMPLE_CAP) break;
+        char s[PAYLOAD];
+        for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
+        if (nofault_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
+            continue;
+        *(int *)&s[0] = fd;
+        *(int *)&s[4] = 64;
+        *(long *)&s[8] = base_off + b * 64;   /* 真实文件偏移 */
+        evt_put(BW_PREAD_SAMPLE, s, PAYLOAD);
+        dbg_pread_sample++;
+    }
 }
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
@@ -1012,9 +1107,13 @@ static struct hook_ent ents[] = {
     {"sys_kill", 2, on_kill, 0, 0},
     {"sys_tgkill", 3, on_tgkill, 0, 0},
     {"sys_tkill", 2, on_tkill, 0, 0},
-    {"sys_exit_group", 1, on_exit_group, 0, 0},
+    {"sys_exit_group", 1, on_exit_group, 0, 0, 0},
     {"sys_rt_sigqueueinfo", 3, on_sigqueueinfo, 0, 0},
     {"sys_rt_tgsigqueueinfo", 4, on_tgsigqueueinfo, 0, 0},
+    {"sys_rt_sigaction", 4, on_sigaction, 0, 0, 0},
+    {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0},
+    {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0},
+    {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1025,6 +1124,8 @@ static void ring_clear(void) {
     for (int i = 0; i < DEDUP_SLOTS; i++) dedup[i].hash = 0;
     dedup_next = 0;
     dbg_readsample = 0;   /* v5.0 #3: clear 后 type26 采样计数复位，否则永久停摆 */
+    dbg_pread_sample = 0; /* v5.1: clear 后 pread 采样计数复位 */
+    dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();
@@ -1058,9 +1159,10 @@ void bbw_ctl(const char *args, char *out, int outlen) {
         pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d",
                 evt_seq, ring_head, ring_drops,
                 target_uid == UID_SILENT ? "silent" : (target_uid ? "uid" : "all-apps"), comm_off);
-        pr_info("[KPMMON] fuse tripped=%d used=%u/%u fusedrop=%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu",
+        pr_info("[KPMMON] fuse tripped=%d used=%u/%u fusedrop=%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu pread=%lu/%lu",
                 fuse_tripped, fuse_events, ARM_MAX_EVT, fuse_drop,
-                dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit);
+                dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit,
+                dbg_pread_param, dbg_pread_sample);
     }
     if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
 }
@@ -1083,7 +1185,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.0.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.1.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1100,12 +1202,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.0.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.1.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.0.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.1.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
