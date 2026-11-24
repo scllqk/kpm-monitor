@@ -79,6 +79,12 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 ## 版本
 
+- 5.1.0（2026-11-24，**新增低频事件 + 解码增强**）：新增 4 个低频 syscall hook——
+  `rt_sigaction`(32, 自杀/崩溃 handler 安装)、`sigaltstack`(33, xcrash 备用栈特征)、
+  `sched_getaffinity`(34, 反调试查 CPU 拓扑)、`pread64`(35, so/APK 完整性校验读)。
+  pread 带独立参数 cap 512 + 内容采样 cap 256（`PREAD_SAMPLE` 36），不耗全局预算、不挤爆 ring。
+  statx mask 塞进 PATH_RET 空闲字段（BTIME/CTIME 反篡改标注）。解码器解 socket family/type、
+  connect IP:port（含 frida 端口 27042 标注）、PROC_READ needle、新类型 32-36。修 `%u` 打印瑕疵。
 - 5.0.0（2026-11-24，**熔断 + 采集修复**）：① 自动熔断——单次布防（uid=NNNN）累计 20 万事件自动回静默，防 app 崩溃重启风暴/信号洪水把 seq 冲到百万级拖垮内核；CTL 新增 `off` 手动静默、status 显示 fuse 状态。② PROC_READ 大块 read 按 64B 分块采样（修真实 app 大块读 status/net/tcp 时 TracerPid 一直采不到的根因，旧逻辑只取前 64B）。③ PTRACE_RET 只记 TRACEME（滤掉 xcrash dumper 的 REGSET/PEEKTEXT 噪声）。④ `clear` 复位 type26 采样计数。⑤ 路径 hook（faccessat/statx/fstatat/readlinkat）新增 after 记录返回值（type 30 PATH_RET，能判断检测是否命中：`ret=-2` ENOENT=未命中）。⑥ 线程创建事件（type 31 CLONE_THREAD）。解码器同步 type 30/31 + PROC_READ needle 标注。
 - 4.9.5（2026-11-24）：默认完全静默——未设 uid 一个事件都不记；`uid=0` 全 app、`uid=NNNN` 只监控目标。
 - 4.9.0（2026-11-23）：内容级侦察——PROC_READ(27)/DIRENT(28)/PTRACE_RET(29)，read/getdents/ptrace after 采样真实内容。

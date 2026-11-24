@@ -23,7 +23,8 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      16:"READCH", 17:"CLOSE", 18:"EXIT", 19:"CONNECT", 20:"SENDTO",
      21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
-     30:"PATH_RET", 31:"CLONE_THREAD"}
+     30:"PATH_RET", 31:"CLONE_THREAD",
+     32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -54,15 +55,46 @@ def decode_value(typ, d):
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
         hit = " <<<NEEDLE" if any(nd.encode() in raw for nd in NEEDLES) else ""
         return f"fd={fd} len={ln} off={off} path={path!r} hex={raw.hex()} ascii={sample}{hit}"
-    if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|path(12)@13
+    if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|path(12)@13|statxmask(4)@30
         ot = struct.unpack_from("<i", d)[0]
         ret = struct.unpack_from("<q", d, 4)[0]
         path = d[13:25].rstrip(b"\0").decode(errors="replace")
         flag = " <== HIT(exists)" if ret == 0 else (" <== MISS(ENOENT)" if ret == -2 else "")
-        return f"{T.get(ot,'?')}({ot}) ret={ret} path={path!r}{flag}"
+        extra = ""
+        if ot == 22:  # STATX: 解 mask 里的反篡改字段
+            mask = struct.unpack_from("<i", d, 30)[0]
+            bits = []
+            if mask & 0x800: bits.append("BTIME")   # 创建时间
+            if mask & 0x040: bits.append("CTIME")   # 状态改变时间
+            if mask & 0x200: bits.append("SIZE")    # 大小
+            if bits: extra = f" mask=0x{mask:x}({'+'.join(bits)}) <== ANTI-TAMPER"
+        return f"{T.get(ot,'?')}({ot}) ret={ret} path={path!r}{flag}{extra}"
     if typ == 31:  # CLONE_THREAD: flags(8)
         fl = struct.unpack_from("<Q", d)[0]
         return f"flags=0x{fl:x} (CLONE_THREAD)"
+    if typ == 32:  # SIGACTION: signum(4)@0 | act_ptr(8)@8
+        sig = struct.unpack_from("<i", d)[0]
+        act = struct.unpack_from("<Q", d, 8)[0]
+        tag = " <== HANDLER-INSTALLED" if act else " (query-only)"
+        return f"sig={sig}({SIG.get(sig,'?')}) act=0x{act:x}{tag}"
+    if typ == 33:  # SIGALTSTACK: ss_ptr(8)@0
+        ss = struct.unpack_from("<Q", d)[0]
+        tag = " <== ALTSTACK-ENABLED" if ss else " (disabled/query)"
+        return f"ss=0x{ss:x}{tag}"
+    if typ == 34:  # SCHEDAFF: pid(4)@0 | cpusetsize(4)@4
+        pid, csz = struct.unpack_from("<ii", d)
+        return f"pid={pid} cpusetsize={csz}"
+    if typ == 35:  # PREAD: fd(4)@0 | count(4)@4 | offset(8)@8
+        fd, cnt = struct.unpack_from("<ii", d)
+        off = struct.unpack_from("<q", d, 8)[0]
+        return f"fd={fd} count={cnt} offset={off}(0x{off:x})"
+    if typ == 36:  # PREAD_SAMPLE: fd(4)|len(4)|off(8)|content(64)@24
+        fd, ln = struct.unpack_from("<ii", d)
+        off = struct.unpack_from("<q", d, 8)[0]
+        raw = d[24:88]
+        sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
+        hit = " <<<NEEDLE" if any(nd.encode() in raw for nd in NEEDLES) else ""
+        return f"fd={fd} len={ln} fileoff={off}(0x{off:x}) ascii={sample}{hit}"
     if typ == 28:  # DIRENT: fd(4)|pid(4)|d_name(40)@8
         fd, dp = struct.unpack_from("<ii", d)
         name = d[8:48].rstrip(b"\0").decode(errors="replace")
@@ -83,12 +115,24 @@ def decode_value(typ, d):
     if typ in (12,18):
         return "code=%d" % struct.unpack_from("<i", d)[0]
     if typ == 19:
-        return "sockaddr=" + d[:16].hex() + " fd=%d" % struct.unpack_from("<i", d, 16)[0]
+        # sockaddr_in: family(2)@0 port(2)@2(大端) addr(4)@4
+        fam, port_be = struct.unpack_from("<HH", d)
+        port = ((port_be & 0xff) << 8) | (port_be >> 8)
+        fd = struct.unpack_from("<i", d, 16)[0]
+        extra = ""
+        if port in (27042, 0x6982): extra = " <== FRIDA-PORT"
+        if fam == 2:  # AF_INET
+            ip = ".".join(str(b) for b in d[4:8])
+            return f"AF_INET {ip}:{port} fd={fd}{extra}"
+        return "sockaddr=" + d[:16].hex() + f" fd={fd}{extra}"
     if typ in (20,21):
         a,bb = struct.unpack_from("<ii", d)
         return f"fd={a} n={bb}"
     if typ in (6,7,8,24):
-        return " ".join(str(x) for x in struct.unpack_from("<III", d))
+        dom, ty, proto = struct.unpack_from("<III", d)
+        dn = {1:"AF_UNIX",2:"AF_INET",10:"AF_INET6",16:"AF_NETLINK"}.get(dom,str(dom))
+        tn = {1:"STREAM",2:"DGRAM",3:"RAW"}.get(ty & 0xff,str(ty))
+        return f"domain={dom}({dn}) type={ty}({tn}) proto={proto}"
     return d.rstrip(b"\0").hex()[:80]
 
 def main():
@@ -228,7 +272,7 @@ def main():
 
     for e in E:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (17,23,25,26,27,28,29,30,31): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36): continue
         print(line(e))
 
 if __name__ == "__main__":
