@@ -1,4 +1,4 @@
-/* kpm-monitor v5.4.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.5.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -273,6 +273,14 @@ struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
                  u32_t done, wanted; int last_len;   /* v4.9.x 降载：熔断 + 关心标记 + 长度缓存 */
                  char path[FD_PATH_LEN]; char acc[64]; };
 static struct fd_path fd_table[FD_TABLE_N];
+
+/* v5.5: 未登记路径 fd 的短读节流表（无锁原子计数）。
+ * 根因：fd_note_read 找不到 fd_table 条目时 reads=0、last_len=-1，
+ * 导致 on_read 节流条件 last_len != rdlen 恒真 → 每次 read 都发 BW_READ，
+ * Thread-19 逐字节扫 fd=303(len=1) 能把 raw 账本打到 400 万触发熔断。
+ * 这里给"未登记 fd 的重复短读"每 256 次才放行 1 次事件，保留首次+长度变化特征。 */
+#define SR_THROTTLE_MASK 255u
+static volatile u32_t sr_throttle[FD_TABLE_N];
 
 static unsigned int fd_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (FD_TABLE_N - 1);
@@ -698,9 +706,18 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             int rdlen = (int)sysarg(a, 2);
             fd_note_read(pid, fd, &reads, &nsamp, rdlen, &done, &last_len,
                          path, sizeof(path));
-            /* v4.9.1 降载：READ 事件只在 首次 / 长度变化 / 每256次 发一次。
-             * 路径+长度信息靠 dedup 计数保留，逐字节扫描不再每次付 hash+锁。 */
-            if (reads == 1 || last_len != rdlen || (reads & 255) == 0) {
+            /* v5.5 修复：未登记路径 fd 的重复短读单独节流。
+             * fd_note_read 找不到条目 → reads=0/last_len=-1，原条件
+             * last_len(-1) != rdlen 恒真，每次 read 都发事件→洪水熔断。
+             * 判定：path 为空(未登记) && len<=8 → 无锁原子计数，每 256 次放行 1 次。
+             * 已登记 fd（path 非空）和 type26 采样路径完全不动。 */
+            int emit = (reads == 1 || last_len != rdlen || (reads & 255) == 0);
+            if (emit && path[0] == 0 && rdlen >= 1 && rdlen <= 8) {
+                unsigned int sh = fd_hash(pid, fd);
+                u32_t sc = __atomic_add_fetch(&sr_throttle[sh], 1, __ATOMIC_RELAXED);
+                if (((sc - 1) & SR_THROTTLE_MASK) != 0) emit = 0;  /* 首次+每256次放行 1 条 */
+            }
+            if (emit) {
                 char d[PAYLOAD];
                 for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
                 *(int *)&d[0] = fd;
@@ -1216,6 +1233,8 @@ static void ring_clear(void) {
     dbg_pread_sample = 0; /* v5.1: clear 后 pread 采样计数复位 */
     dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
     dbg_newhook_cap = 0;      /* v5.4: clear 后 prctl/personality/kcmp 计数复位 */
+    /* v5.5: 未登记短读节流表全部清零（规则23: clear 不留旧基线，否则首轮256次被吞） */
+    for (int i = 0; i < FD_TABLE_N; i++) __atomic_store_n(&sr_throttle[i], 0, __ATOMIC_RELAXED);
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();
@@ -1274,7 +1293,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.4.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.5.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1291,12 +1310,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.4.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.5.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.4.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.5.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
