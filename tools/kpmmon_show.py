@@ -128,7 +128,15 @@ def decode_value(typ, d):
     if typ in (20,21):
         a,bb = struct.unpack_from("<ii", d)
         return f"fd={a} n={bb}"
-    if typ in (6,7,8,24):
+    if typ == 7:  # CLONE_PROC: ulong flags@0（与 CLONE_THREAD 的 flags 同布局）
+        fl = struct.unpack_from("<Q", d)[0]
+        return f"flags=0x{fl:x} (CLONE_PROC)"
+    if typ == 8:  # PTRACE: req(4)@0 | tpid(4)@4 | "REQ=name"@8
+        req, tpid = struct.unpack_from("<ii", d)
+        name = d[8:].rstrip(b"\0").decode(errors="replace")
+        flag = " <== TRACEME(anti-debug self-check)" if req == 0 else ""
+        return f"req={req}({name}) tpid={tpid}{flag}"
+    if typ in (6, 24):  # SOCKET / OPENAT2: domain,type,proto（24 当前无发出点）
         dom, ty, proto = struct.unpack_from("<III", d)
         dn = {1:"AF_UNIX",2:"AF_INET",10:"AF_INET6",16:"AF_NETLINK"}.get(dom,str(dom))
         tn = {1:"STREAM",2:"DGRAM",3:"RAW"}.get(ty & 0xff,str(ty))
@@ -162,7 +170,7 @@ def main():
 
     def line(e, mark=" "):
         ts, uid, pid, seq, typ, n, comm, val = e
-        return f"{mark}{seq:6d} u{uid:<6d} p{pid:<6d} {T.get(typ,typ):11s} x{n:<4d} {comm:16s} {val}"
+        return f"{mark}{seq:6d} u{uid:<6d} p{pid:<6d} {str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}"
 
     if mode == "trace":
         if target and target.lower().startswith("seq="):
