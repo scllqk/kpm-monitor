@@ -82,12 +82,16 @@ enum {
     BW_SIGALTSTACK = 33,   /* v5.1: sigaltstack — xcrash 备用信号栈特征 */
     BW_SCHEDAFF = 34,      /* v5.1: sched_getaffinity — 反调试/反模拟器查 CPU 拓扑 */
     BW_PREAD = 35,         /* v5.1: pread64 参数（fd/count/offset） */
-    BW_PREAD_SAMPLE = 36   /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
+    BW_PREAD_SAMPLE = 36,  /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
+    BW_MEMFD = 37,         /* v5.3: memfd_create — 文件名前24B + flags（memfd 注入/frida agent 落 fd） */
+    BW_PVM_READ = 38,      /* v5.3: process_vm_readv 参数（pid/lvec/rvec/cnt，不读内容） */
+    BW_PVM_WRITE = 39      /* v5.3: process_vm_writev 参数（同上，注入痕迹） */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
 #define BW_PREAD_SAMPLE_CAP 256   /* v5.1: pread 采样独立 cap，256 块=16KB，不挤爆 ring */
 #define BW_PREAD_PARAM_CAP 512    /* v5.1: pread 参数事件 cap，防定点重复读耗光全局预算 */
+#define BW_PVM_CAP         128u   /* v5.3: memfd/process_vm 三类新事件共用 cap（防洪水） */
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
 
@@ -464,6 +468,7 @@ static ulong_t dbg_openat = 0, dbg_copyfail = 0, dbg_magic = 0;
 static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
 static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap，clear 复位） */
 static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
+static ulong_t dbg_pvm_cap = 0;         /* v5.3: process_vm 参数事件计数（独立 cap，clear 复位） */
 
 static void dedup_invalidate_slot(u32_t slot) {
     for (int i = 0; i < DEDUP_SLOTS; i++)
@@ -1044,6 +1049,54 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
         dbg_pread_sample++;
     }
 }
+
+/* v5.3: memfd_create(const char __user *uname, unsigned int flags)
+ * 只记文件名前 24B（bbw_copy_path 三级兜底安全读）+ flags；独立 cap。
+ * 防卡死：入口 cap 128 + evt_put 内 fuse_ok + uid 门控，继承全部防线。 */
+static void on_memfd(hook_fargs2_t *a, void *ud) {
+    (void)ud;
+    if (dbg_pvm_cap >= BW_PVM_CAP) return;   /* 共用 cap 预算：三个新事件合计 128 */
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    bbw_copy_path(d, (const void *)sysarg(a, 0), 24);   /* name 前24B，nofault 兜底 */
+    *(int *)&d[24] = (int)sysarg(a, 1);                 /* flags */
+    evt_put(BW_MEMFD, d, 28);
+    dbg_pvm_cap++;
+}
+
+/* ===== v5.3: process_vm_readv/writev 参数监听（只读，不读用户 buffer） =====
+ * 内核签名 6 参: (pid_t pid, const struct iovec __user *lvec,
+ *                  unsigned long liovcnt, const struct iovec __user *rvec,
+ *                  unsigned long riovcnt, unsigned long flags)
+ * 只记 pid + lvec/rvec 指针值 + iovcnt —— 全是寄存器参数，零 nofault 读、
+ * 零 fargs arg 修改（不碰 arg0..5，无需 local 传状态）。独立 cap 128，
+ * evt_put 内部 fuse_ok + uid 门控，继承 v5.2.0 全部防卡死防线。 */
+static void on_pvm_read(hook_fargs6_t *a, void *ud) {
+    (void)ud;
+    if (dbg_pvm_cap >= BW_PVM_CAP) return;   /* 入口 cap：超额直接 return，零锁零 hash */
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)sysarg(a, 0);              /* target pid */
+    *(ulong_t *)&d[8] = sysarg(a, 1);               /* lvec 指针（不读内容） */
+    *(ulong_t *)&d[16] = sysarg(a, 3);              /* rvec 指针（不读内容） */
+    *(int *)&d[24] = (int)sysarg(a, 2);             /* liovcnt */
+    *(int *)&d[28] = (int)sysarg(a, 4);             /* riovcnt */
+    evt_put(BW_PVM_READ, d, 32);
+    dbg_pvm_cap++;
+}
+static void on_pvm_write(hook_fargs6_t *a, void *ud) {
+    (void)ud;
+    if (dbg_pvm_cap >= BW_PVM_CAP) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)sysarg(a, 0);
+    *(ulong_t *)&d[8] = sysarg(a, 1);
+    *(ulong_t *)&d[16] = sysarg(a, 3);
+    *(int *)&d[24] = (int)sysarg(a, 2);
+    *(int *)&d[28] = (int)sysarg(a, 4);
+    evt_put(BW_PVM_WRITE, d, 32);
+    dbg_pvm_cap++;
+}
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
     (void)ud;
@@ -1147,6 +1200,9 @@ static struct hook_ent ents[] = {
     {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0},
     {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0},
     {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
+    {"sys_memfd_create", 2, on_memfd, 0, 0, 0},
+    {"sys_process_vm_readv", 6, on_pvm_read, 0, 0, 0},
+    {"sys_process_vm_writev", 6, on_pvm_write, 0, 0, 0},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1159,6 +1215,7 @@ static void ring_clear(void) {
     dbg_readsample = 0;   /* v5.0 #3: clear 后 type26 采样计数复位，否则永久停摆 */
     dbg_pread_sample = 0; /* v5.1: clear 后 pread 采样计数复位 */
     dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
+    dbg_pvm_cap = 0;      /* v5.3: clear 后 process_vm 计数复位 */
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();

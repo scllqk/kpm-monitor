@@ -24,7 +24,7 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
      30:"PATH_RET", 31:"CLONE_THREAD",
-     32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE"}
+     32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD",     36:"PREAD_SAMPLE", 37:"MEMFD", 38:"PVM_READ", 39:"PVM_WRITE"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -88,6 +88,18 @@ def decode_value(typ, d):
         fd, cnt = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<q", d, 8)[0]
         return f"fd={fd} count={cnt} offset={off}(0x{off:x})"
+    if typ == 37:  # MEMFD: name(24)@0 | flags(4)@24
+        name = d[0:24].rstrip(b"\0").decode(errors="replace")
+        flags = struct.unpack_from("<i", d, 24)[0]
+        return f"name={name!r} flags=0x{flags:x}"
+    if typ in (38, 39):  # PVM_READ/WRITE: pid(4)@0 | lvec(8)@8 | rvec(8)@16 | liov(4)@24 | riov(4)@28
+        pid = struct.unpack_from("<i", d)[0]
+        lvec = struct.unpack_from("<Q", d, 8)[0]
+        rvec = struct.unpack_from("<Q", d, 16)[0]
+        liov, riov = struct.unpack_from("<ii", d, 24)
+        kind = "READ" if typ == 38 else "WRITE"
+        flag = " <== CROSS-PROC" if pid > 0 else ""
+        return f"target_pid={pid} lvec=0x{lvec:x} rvec=0x{rvec:x} liov={liov} riov={riov} [{kind}]{flag}"
     if typ == 36:  # PREAD_SAMPLE: fd(4)|len(4)|off(8)|content(64)@24
         fd, ln = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<q", d, 8)[0]
@@ -152,7 +164,10 @@ def main():
     target = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
     b = open(sys.argv[1], "rb").read()
     def seq_ok(stride):
-        if len(b) < stride * 3: return False
+        if len(b) < stride * 3:
+            # 少于3条无法用递增 seq 判定：退化为按文件能否整除 stride 判断
+            # （旧逻辑一律判 64B，导致小文件里 type>=32 的新事件解码错位崩溃）
+            return len(b) % stride == 0 and len(b) >= stride
         s = [struct.unpack_from("<I", b, k * stride + 16)[0] for k in range(3)]
         return s[1] == s[0] + 1 and s[2] == s[1] + 1
     esz = 128 if seq_ok(128) else 64
@@ -280,7 +295,7 @@ def main():
 
     for e in E:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39): continue
         print(line(e))
 
 if __name__ == "__main__":
