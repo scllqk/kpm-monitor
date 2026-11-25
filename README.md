@@ -4,6 +4,18 @@ KernelPatch / APatch 内核态 **App syscall 监视器（只读）**。通过 sy
 
 **边界**：只观测 syscall 层，不拦截、不改参数；用户态 so 内部的检测判决（比对特征后决定自杀）不可见——它能回答"扫了什么、谁发的信号"，回答不了"哪行 so 代码做的判决"。
 
+## 取证闭环：内核只负责"记"，用户态负责"读得懂"
+
+这是本项目最容易被误解的一点：**KPM 模块本身不产出可读证据，它只把 syscall 事件以定长二进制写进内核环形缓冲**。真正把 ring 变成"壳扫了哪些路径 / 谁发了 SIGKILL / 检测是否命中（PATH_RET ret=-2=未命中）"的，是用户态解码器 `tools/kpmmon_show.py`。两者是同一条证据链的两半，缺一半就不成立：
+
+```
+目标 App syscall → KPM hook（只读记录）→ 内核 ring[4096]（128B/条二进制）
+→ 魔法路径 /data/local/tmp/.kpmmondump 读出 events.bin
+→ kpmmon_show.py 解码 → 可读事件流 / trace 倒推（崩溃/退出前的"面包屑"）
+```
+
+为什么解码器放在用户态、不塞进内核：内核侧要的是**最小、只读、低延迟**（hook 热路径里不能做字符串拼装/格式化）；把语义还原（fd→路径回溯、needle 标注、`×N` 去重展开、trace 倒推）放到用户态，既不让内核变重，也让证据可以按 `all` / `trace` / `read` / `sig` 多视角反复重放。因此**用户态解码器是正式交付物，不是随手脚本**——v5.2.0 起它与 `.kpm` 一起放进 GitHub Release。
+
 ## 目录
 
 - `src/main.c` — KPM 入口（`KPM_INIT` / `KPM_CTL0` / `KPM_EXIT`）
@@ -14,7 +26,7 @@ KernelPatch / APatch 内核态 **App syscall 监视器（只读）**。通过 sy
 
 ## 编译
 
-正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `kpm-monitor.kpm` 作为 artifact 上传；tag 同时发 Release。
+正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `kpm-monitor.kpm` 作为 artifact 上传；tag 同时发 Release。**Release 含两个交付物**：`kpm-monitor.kpm`（内核模块）+ `kpmmon_show.py`（用户态解码器）——两者是一条证据链的两半，用解码器请从同一 release 下载配套版本，避免事件布局版本错配（64B/128B 靠解码器自动识别，但事件类型定义要对齐）。下载地址：`https://github.com/scllqk/kpm-monitor/releases`（当前 v5.2.0）。
 
 本地兜底（需自备 aarch64-none-elf 交叉链）：
 
