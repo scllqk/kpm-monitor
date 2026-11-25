@@ -1,4 +1,4 @@
-/* kpm-monitor v5.5.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.6.0-probe — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -99,6 +99,13 @@ enum {
 #define EVT_SZ   128
 #define EVT_N    4096
 #define PAYLOAD  88
+
+/* v5.6.0-probe: BSS 加载探针 —— 模拟新采样方案 sbuf(264KB)的静态内存占用，
+ * 验证 KP loader 能否加载约 1MB BSS 的 KPM。仅占位，不参与任何逻辑。
+ * touch 字段在 init 时写一次防止编译器优化掉；确认加载后即可移除本探针。 */
+#define PROBE_BYTES (264 * 1024)
+static volatile char probe_sbuf[PROBE_BYTES];
+static volatile int  probe_touch = 0;
 
 struct bw_evt {
     ulong_t ts;
@@ -1324,11 +1331,14 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.5.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.6.0-probe init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
             comm_off, compat_arm64);
+    probe_sbuf[0] = 0x5a; probe_sbuf[PROBE_BYTES - 1] = 0xa5;  /* touch 首尾，确认 BSS 可写 */
+    probe_touch = (probe_sbuf[0] == 0x5a && probe_sbuf[PROBE_BYTES - 1] == 0xa5) ? 1 : 0;
+    pr_info("[KPMMON] BSS probe: size=%dKB touch=%d (1=可写,加载成功)", PROBE_BYTES / 1024, probe_touch);
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
@@ -1341,12 +1351,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.5.1-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.6.0probe-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.5.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.6.0-probe exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
