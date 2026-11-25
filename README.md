@@ -91,6 +91,7 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 ## 版本
 
+- 5.3.0（2026-11-25，**新增 3 个反注入 syscall hook**）：新增 `memfd_create`(37, 文件名前24B+flags)、`process_vm_readv`(38, 目标pid+lvec/rvec指针+iovcnt)、`process_vm_writev`(39, 同38)——memfd 是 frida agent 落 fd 的入口，process_vm 是跨进程读写的全貌。三者**共享独立 cap 128**，全部走 `evt_put`（继承 v5.2.0 的 fuse_ok+uid 门控+自动回静默），只读寄存器参数、不读用户 buffer（memfd 文件名用 `bbw_copy_path` 三级兜底），**不碰 fargs arg0-5**（无 wxshadow 的 arg5 坑）。解码器同步加 37/38/39 解析 + 修 3 个 bug（type7 CLONE_PROC 误解码、type8 PTRACE 崩溃、少条目文件误判 64B 崩溃）。对照 Mystic 4.19.325 内核源码逐条核对 nargs/ABI/符号可见性。
 - 5.2.0（2026-11-24，**根因修复：30 秒烧光预算**）：① 双账本熔断——账本A `commit`（落盘数）100 万，正常反检测窗口从 30s → 约 8 分钟；账本B `raw`（原始准入，dedup 命中也算）400 万硬顶，专防「纯 dedup 洪水」（实测 raw20万 vs 落盘6.2万=3.2:1，旧账本把可免费压缩的重复也算预算，30s 烧光）；任一超限即回静默，ring 不清空。移除速率门（需阈值标定、有误触发丢注入现场的风险）。② 信号/退出/CLONE_THREAD 入口限流 256/256/512——这类事件绕过 uid 门控是洪水大头，前 N 条完整保留「谁杀了目标」证据，超额脉冲在入口就丢弃（不拿锁、不算 hash）。③ read 保持 v4.9.3 窄表（撤销宽表，避免 `/proc`、`/sys` 等宽前缀把无关 fd 翻成慢路径制造锁洪水）。status 显示双账本 + 三个 cap 计数。
 - 5.1.0（2026-11-24，**新增低频事件 + 解码增强**）：新增 4 个低频 syscall hook——
   `rt_sigaction`(32, 自杀/崩溃 handler 安装)、`sigaltstack`(33, xcrash 备用栈特征)、
