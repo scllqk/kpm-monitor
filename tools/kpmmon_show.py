@@ -95,10 +95,13 @@ def decode_value(typ, d):
         arg3 = struct.unpack_from("<Q", d, 16)[0]
         OPT = {3:"PR_GET_DUMPABLE", 4:"PR_SET_DUMPABLE", 15:"PR_SET_NAME", 16:"PR_GET_NAME",
                22:"PR_SET_SECCOMP", 23:"PR_GET_SECCOMP", 38:"PR_SET_PTRACER",
+               55:"PR_SET_TAGGED_ADDR_CTRL", 0x53564d41:"PR_SET_VMA",
                0x59616d61:"PR_SET_PTRACER_ALL"}
         oname = OPT.get(option, str(option))
         flag = " <== ANTI-DEBUG(dumpable off)" if option == 4 and arg2 == 0 else ""
         flag += " <== SECCOMP" if option in (22, 23) else ""
+        flag += " <== ANTI-DEBUG(check dumpable)" if option == 3 else ""
+        # PR_SET_VMA(0x53564d41) arg3 指向 VMA 名字符串，bionic 分配器常态，非检测 → 不标注
         return f"option={oname} arg2=0x{arg2:x} arg3=0x{arg3:x}{flag}"
     if typ == 38:  # PERSONALITY: personality(4)@0
         val = struct.unpack_from("<i", d)[0]
