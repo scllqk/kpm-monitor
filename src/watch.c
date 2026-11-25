@@ -1,4 +1,4 @@
-/* kpm-monitor v5.2.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.4.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -83,15 +83,15 @@ enum {
     BW_SCHEDAFF = 34,      /* v5.1: sched_getaffinity — 反调试/反模拟器查 CPU 拓扑 */
     BW_PREAD = 35,         /* v5.1: pread64 参数（fd/count/offset） */
     BW_PREAD_SAMPLE = 36,  /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
-    BW_MEMFD = 37,         /* v5.3: memfd_create — 文件名前24B + flags（memfd 注入/frida agent 落 fd） */
-    BW_PVM_READ = 38,      /* v5.3: process_vm_readv 参数（pid/lvec/rvec/cnt，不读内容） */
-    BW_PVM_WRITE = 39      /* v5.3: process_vm_writev 参数（同上，注入痕迹） */
+    BW_PRCTL = 37,         /* v5.4: prctl — PR_SET_DUMPABLE/PR_SET_NAME/PR_SET_SECCOMP（壳改自身状态逃避检测） */
+    BW_PERSONALITY = 38,   /* v5.4: personality — ADDR_NO_RANDOMIZE（反 ASLR/反模拟器） */
+    BW_KCMP = 39           /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
 #define BW_PREAD_SAMPLE_CAP 256   /* v5.1: pread 采样独立 cap，256 块=16KB，不挤爆 ring */
 #define BW_PREAD_PARAM_CAP 512    /* v5.1: pread 参数事件 cap，防定点重复读耗光全局预算 */
-#define BW_PVM_CAP         128u   /* v5.3: memfd/process_vm 三类新事件共用 cap（防洪水） */
+#define BW_NEWHOOK_CAP     256u   /* v5.4: prctl/personality/kcmp 三类新事件共用 cap（防洪水） */
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
 
@@ -468,7 +468,7 @@ static ulong_t dbg_openat = 0, dbg_copyfail = 0, dbg_magic = 0;
 static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
 static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap，clear 复位） */
 static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
-static ulong_t dbg_pvm_cap = 0;         /* v5.3: process_vm 参数事件计数（独立 cap，clear 复位） */
+static ulong_t dbg_newhook_cap = 0;      /* v5.4: prctl/personality/kcmp 事件计数（独立 cap，clear 复位） */
 
 static void dedup_invalidate_slot(u32_t slot) {
     for (int i = 0; i < DEDUP_SLOTS; i++)
@@ -1050,52 +1050,52 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
     }
 }
 
-/* v5.3: memfd_create(const char __user *uname, unsigned int flags)
- * 只记文件名前 24B（bbw_copy_path 三级兜底安全读）+ flags；独立 cap。
- * 防卡死：入口 cap 128 + evt_put 内 fuse_ok + uid 门控，继承全部防线。 */
-static void on_memfd(hook_fargs2_t *a, void *ud) {
+/* ===== v5.4: prctl / personality / kcmp —— 壳改自身状态/查环境的检测面 =====
+ * 三者都是"壳反向探测自己有没有被调试/注入"的 syscall，正是监控初衷要的。
+ * 全部只读寄存器参数（sysarg），零 nofault 读、零 fargs arg 修改。
+ * 共用 cap 256 + evt_put 内 fuse_ok + uid 门控，继承 v5.2.0 全部防卡死防线。 */
+
+/* prctl(int option, unsigned long arg2, arg3, arg4, arg5) — 5 参
+ * 只记 option@0 + arg2@8 + arg3@16（PR_SET_DUMPABLE 的 0/1、PR_SET_SECCOMP 的 mode
+ * 都在 arg2；PR_SET_NAME 的 name 是用户指针，只记指针值不读内容）。 */
+static void on_prctl(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    if (dbg_pvm_cap >= BW_PVM_CAP) return;   /* 共用 cap 预算：三个新事件合计 128 */
+    if (dbg_newhook_cap >= BW_NEWHOOK_CAP) return;   /* 入口 cap：超额零锁 return */
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    bbw_copy_path(d, (const void *)sysarg(a, 0), 24);   /* name 前24B，nofault 兜底 */
-    *(int *)&d[24] = (int)sysarg(a, 1);                 /* flags */
-    evt_put(BW_MEMFD, d, 28);
-    dbg_pvm_cap++;
+    *(int *)&d[0] = (int)sysarg(a, 0);              /* option */
+    *(ulong_t *)&d[8] = sysarg(a, 1);               /* arg2 */
+    *(ulong_t *)&d[16] = sysarg(a, 2);              /* arg3 */
+    evt_put(BW_PRCTL, d, 24);
+    dbg_newhook_cap++;
 }
 
-/* ===== v5.3: process_vm_readv/writev 参数监听（只读，不读用户 buffer） =====
- * 内核签名 6 参: (pid_t pid, const struct iovec __user *lvec,
- *                  unsigned long liovcnt, const struct iovec __user *rvec,
- *                  unsigned long riovcnt, unsigned long flags)
- * 只记 pid + lvec/rvec 指针值 + iovcnt —— 全是寄存器参数，零 nofault 读、
- * 零 fargs arg 修改（不碰 arg0..5，无需 local 传状态）。独立 cap 128，
- * evt_put 内部 fuse_ok + uid 门控，继承 v5.2.0 全部防卡死防线。 */
-static void on_pvm_read(hook_fargs6_t *a, void *ud) {
+/* personality(unsigned int personality) — 1 参
+ * ADDR_NO_RANDOMIZE(0x0040000) = 反 ASLR；ADDR_COMPAT_LAYOUT = 反布局随机化。 */
+static void on_personality(hook_fargs1_t *a, void *ud) {
     (void)ud;
-    if (dbg_pvm_cap >= BW_PVM_CAP) return;   /* 入口 cap：超额直接 return，零锁零 hash */
+    if (dbg_newhook_cap >= BW_NEWHOOK_CAP) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)sysarg(a, 0);              /* target pid */
-    *(ulong_t *)&d[8] = sysarg(a, 1);               /* lvec 指针（不读内容） */
-    *(ulong_t *)&d[16] = sysarg(a, 3);              /* rvec 指针（不读内容） */
-    *(int *)&d[24] = (int)sysarg(a, 2);             /* liovcnt */
-    *(int *)&d[28] = (int)sysarg(a, 4);             /* riovcnt */
-    evt_put(BW_PVM_READ, d, 32);
-    dbg_pvm_cap++;
+    *(int *)&d[0] = (int)sysarg(a, 0);              /* personality 值 */
+    evt_put(BW_PERSONALITY, d, 8);
+    dbg_newhook_cap++;
 }
-static void on_pvm_write(hook_fargs6_t *a, void *ud) {
+
+/* kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, idx2) — 5 参
+ * KCMP_VM(1)/KCMP_FILE(0) 查两进程是否共享 VM/fd — 反注入/反多开/反调试标志。 */
+static void on_kcmp(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    if (dbg_pvm_cap >= BW_PVM_CAP) return;
+    if (dbg_newhook_cap >= BW_NEWHOOK_CAP) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)sysarg(a, 0);
-    *(ulong_t *)&d[8] = sysarg(a, 1);
-    *(ulong_t *)&d[16] = sysarg(a, 3);
-    *(int *)&d[24] = (int)sysarg(a, 2);
-    *(int *)&d[28] = (int)sysarg(a, 4);
-    evt_put(BW_PVM_WRITE, d, 32);
-    dbg_pvm_cap++;
+    *(int *)&d[0] = (int)sysarg(a, 0);              /* pid1 */
+    *(int *)&d[4] = (int)sysarg(a, 1);              /* pid2 */
+    *(int *)&d[8] = (int)sysarg(a, 2);              /* type */
+    *(ulong_t *)&d[16] = sysarg(a, 3);              /* idx1 */
+    *(ulong_t *)&d[24] = sysarg(a, 4);              /* idx2 */
+    evt_put(BW_KCMP, d, 32);
+    dbg_newhook_cap++;
 }
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
@@ -1200,9 +1200,9 @@ static struct hook_ent ents[] = {
     {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0},
     {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0},
     {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
-    {"sys_memfd_create", 2, on_memfd, 0, 0, 0},
-    {"sys_process_vm_readv", 6, on_pvm_read, 0, 0, 0},
-    {"sys_process_vm_writev", 6, on_pvm_write, 0, 0, 0},
+    {"sys_prctl", 5, on_prctl, 0, 0, 0},
+    {"sys_personality", 1, on_personality, 0, 0, 0},
+    {"sys_kcmp", 5, on_kcmp, 0, 0, 0},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1215,7 +1215,7 @@ static void ring_clear(void) {
     dbg_readsample = 0;   /* v5.0 #3: clear 后 type26 采样计数复位，否则永久停摆 */
     dbg_pread_sample = 0; /* v5.1: clear 后 pread 采样计数复位 */
     dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
-    dbg_pvm_cap = 0;      /* v5.3: clear 后 process_vm 计数复位 */
+    dbg_newhook_cap = 0;      /* v5.4: clear 后 prctl/personality/kcmp 计数复位 */
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();
@@ -1274,7 +1274,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.2.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.4.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1291,12 +1291,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.2.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.4.0-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.2.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.4.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }

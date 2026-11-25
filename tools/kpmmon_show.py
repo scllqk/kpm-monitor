@@ -24,7 +24,8 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
      30:"PATH_RET", 31:"CLONE_THREAD",
-     32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD",     36:"PREAD_SAMPLE", 37:"MEMFD", 38:"PVM_READ", 39:"PVM_WRITE"}
+     32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE",
+     37:"PRCTL", 38:"PERSON", 39:"KCMP"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -88,18 +89,34 @@ def decode_value(typ, d):
         fd, cnt = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<q", d, 8)[0]
         return f"fd={fd} count={cnt} offset={off}(0x{off:x})"
-    if typ == 37:  # MEMFD: name(24)@0 | flags(4)@24
-        name = d[0:24].rstrip(b"\0").decode(errors="replace")
-        flags = struct.unpack_from("<i", d, 24)[0]
-        return f"name={name!r} flags=0x{flags:x}"
-    if typ in (38, 39):  # PVM_READ/WRITE: pid(4)@0 | lvec(8)@8 | rvec(8)@16 | liov(4)@24 | riov(4)@28
-        pid = struct.unpack_from("<i", d)[0]
-        lvec = struct.unpack_from("<Q", d, 8)[0]
-        rvec = struct.unpack_from("<Q", d, 16)[0]
-        liov, riov = struct.unpack_from("<ii", d, 24)
-        kind = "READ" if typ == 38 else "WRITE"
-        flag = " <== CROSS-PROC" if pid > 0 else ""
-        return f"target_pid={pid} lvec=0x{lvec:x} rvec=0x{rvec:x} liov={liov} riov={riov} [{kind}]{flag}"
+    if typ == 37:  # PRCTL: option(4)@0 | arg2(8)@8 | arg3(8)@16
+        option = struct.unpack_from("<i", d)[0]
+        arg2 = struct.unpack_from("<Q", d, 8)[0]
+        arg3 = struct.unpack_from("<Q", d, 16)[0]
+        OPT = {3:"PR_GET_DUMPABLE", 4:"PR_SET_DUMPABLE", 15:"PR_SET_NAME", 16:"PR_GET_NAME",
+               22:"PR_SET_SECCOMP", 23:"PR_GET_SECCOMP", 38:"PR_SET_PTRACER",
+               0x59616d61:"PR_SET_PTRACER_ALL"}
+        oname = OPT.get(option, str(option))
+        flag = " <== ANTI-DEBUG(dumpable off)" if option == 4 and arg2 == 0 else ""
+        flag += " <== SECCOMP" if option in (22, 23) else ""
+        return f"option={oname} arg2=0x{arg2:x} arg3=0x{arg3:x}{flag}"
+    if typ == 38:  # PERSONALITY: personality(4)@0
+        val = struct.unpack_from("<i", d)[0]
+        flags = []
+        if val & 0x0040000: flags.append("ADDR_NO_RANDOMIZE")
+        if val & 0x0080000: flags.append("ADDR_COMPAT_LAYOUT")
+        if val & 0x0200000: flags.append("READ_IMPLIES_EXEC")
+        note = " <== ANTI-ASLR" if val & 0x0040000 else ""
+        return f"personality=0x{val:x} [{'|'.join(flags) or 'default'}]{note}"
+    if typ == 39:  # KCMP: pid1(4)@0 | pid2(4)@4 | type(4)@8 | idx1(8)@16 | idx2(8)@24
+        pid1, pid2, ktype = struct.unpack_from("<ii i", d)
+        idx1 = struct.unpack_from("<Q", d, 16)[0]
+        idx2 = struct.unpack_from("<Q", d, 24)[0]
+        KT = {0:"KCMP_FILE", 1:"KCMP_VM", 2:"KCMP_FILES", 3:"KCMP_FS", 4:"KCMP_SIGHAND",
+              5:"KCMP_SYSVSEM", 6:"KCMP_IO", 7:"KCMP_EPOLL_TFD"}
+        kname = KT.get(ktype, str(ktype))
+        flag = " <== ANTI-INJECT(shared VM?)" if ktype == 1 and pid1 != pid2 else ""
+        return f"pid1={pid1} pid2={pid2} type={kname} idx1={idx1} idx2={idx2}{flag}"
     if typ == 36:  # PREAD_SAMPLE: fd(4)|len(4)|off(8)|content(64)@24
         fd, ln = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<q", d, 8)[0]
