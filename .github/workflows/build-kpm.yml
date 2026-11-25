@@ -65,4 +65,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" kpm-monitor.kpm --title "$GITHUB_REF_NAME" --generate-notes
+        # 交付必须自带解码器：没有 kpmmon_show.py 用户拿到 .kpm 也无法解码 dump
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # release 已存在(如重跑 tag)：只补 asset，不重建，避免影响已下载用户
+            gh release upload "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py --title "$GITHUB_REF_NAME" --generate-notes
+          fi
