@@ -1,4 +1,4 @@
-/* kpm-monitor v5.5.0 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.5.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -280,7 +280,9 @@ static struct fd_path fd_table[FD_TABLE_N];
  * Thread-19 逐字节扫 fd=303(len=1) 能把 raw 账本打到 400 万触发熔断。
  * 这里给"未登记 fd 的重复短读"每 256 次才放行 1 次事件，保留首次+长度变化特征。 */
 #define SR_THROTTLE_MASK 255u
-static volatile u32_t sr_throttle[FD_TABLE_N];
+static volatile u32_t sr_throttle[FD_TABLE_N];  /* 每个 (pid,fd) 槽的真实短读次数（未压缩） */
+static volatile u32_t sr_pid[FD_TABLE_N];       /* 槽归属 pid（status 精确计数用） */
+static volatile int   sr_fd[FD_TABLE_N];        /* 槽归属 fd */
 
 static unsigned int fd_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (FD_TABLE_N - 1);
@@ -715,6 +717,10 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             if (emit && path[0] == 0 && rdlen >= 1 && rdlen <= 8) {
                 unsigned int sh = fd_hash(pid, fd);
                 u32_t sc = __atomic_add_fetch(&sr_throttle[sh], 1, __ATOMIC_RELAXED);
+                if (sc == 1) {   /* 首次占用：记录归属供 status 精确计数（无锁，写一次） */
+                    __atomic_store_n(&sr_pid[sh], pid, __ATOMIC_RELAXED);
+                    __atomic_store_n(&sr_fd[sh], fd, __ATOMIC_RELAXED);
+                }
                 if (((sc - 1) & SR_THROTTLE_MASK) != 0) emit = 0;  /* 首次+每256次放行 1 条 */
             }
             if (emit) {
@@ -1234,7 +1240,11 @@ static void ring_clear(void) {
     dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
     dbg_newhook_cap = 0;      /* v5.4: clear 后 prctl/personality/kcmp 计数复位 */
     /* v5.5: 未登记短读节流表全部清零（规则23: clear 不留旧基线，否则首轮256次被吞） */
-    for (int i = 0; i < FD_TABLE_N; i++) __atomic_store_n(&sr_throttle[i], 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < FD_TABLE_N; i++) {
+        __atomic_store_n(&sr_throttle[i], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&sr_pid[i], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&sr_fd[i], 0, __ATOMIC_RELAXED);
+    }
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();
@@ -1271,6 +1281,27 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                 sig_cap_kill, sig_cap_exit, clone_cap_thread,
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit,
                 dbg_pread_param, dbg_pread_sample);
+        /* v5.5: 未登记短读的精确计数（真实次数，未受 1/256 节流压缩）。
+         * 只在 status 调用时扫描 1024 槽 O(1024)，热路径零额外开销。
+         * 输出：活动槽数 / 总次数 / 最热槽(pid,fd,次数)。 */
+        {
+            ulong_t sr_total = 0, sr_top = 0;
+            u32_t top_pid = 0, top_fd = 0;
+            int active = 0;
+            for (int i = 0; i < FD_TABLE_N; i++) {
+                u32_t c = __atomic_load_n(&sr_throttle[i], __ATOMIC_RELAXED);
+                if (!c) continue;
+                active++;
+                sr_total += c;
+                if (c > sr_top) {
+                    sr_top = c;
+                    top_pid = __atomic_load_n(&sr_pid[i], __ATOMIC_RELAXED);
+                    top_fd  = (u32_t)__atomic_load_n(&sr_fd[i], __ATOMIC_RELAXED);
+                }
+            }
+            pr_info("[KPMMON] sr active=%d total=%lu top_pid=%u top_fd=%u top_n=%lu (真实短读次数,未压缩)",
+                    active, sr_total, top_pid, top_fd, sr_top);
+        }
     }
     if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
 }
@@ -1293,7 +1324,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.5.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.5.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1310,12 +1341,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.5.0-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.5.1-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.5.0 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.5.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
