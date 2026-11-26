@@ -1,4 +1,4 @@
-/* kpm-monitor v5.6.0-probe — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.6.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -100,12 +100,64 @@ enum {
 #define EVT_N    4096
 #define PAYLOAD  88
 
-/* v5.6.0-probe: BSS 加载探针 —— 模拟新采样方案 sbuf(264KB)的静态内存占用，
- * 验证 KP loader 能否加载约 1MB BSS 的 KPM。仅占位，不参与任何逻辑。
- * touch 字段在 init 时写一次防止编译器优化掉；确认加载后即可移除本探针。 */
-#define PROBE_BYTES (264 * 1024)
-static volatile char probe_sbuf[PROBE_BYTES];
-static volatile int  probe_touch = 0;
+/* ===== v5.6.1: needle 过滤式稀疏采样（第一步：逻辑+计数，无 dump 通道） =====
+ * 只把命中注入特征 needle 的 ±窗口写独立 sbuf，绕开 evt_put/bw_lock/fuse/dedup。
+ * 独立 s_lock 只护索引；nofault 全在锁外做；环形覆盖最旧 + pin 区首命中锁定。
+ * BSS 已由 v5.6.0-probe 实测 ~1MB 可加载，这里把占位换成真实结构。 */
+#define SBUF_N      2048                 /* 环形采样条目数 */
+#define SPIN_N      64                   /* pin 区：每种 needle 首命中锁一条 */
+#define SREC_SZ     128                  /* 每条 = 头 40B + 数据 88B */
+#define SBUF_BYTES  (SBUF_N * SREC_SZ)
+#define SPIN_BYTES  (SPIN_N * SREC_SZ)
+#define S_SCAN_EVERY 256                 /* 每(pid,fd)每 256 次读才扫一次（防热路径洪水） */
+#define S_CHUNK    1024                  /* 分块 nofault 扫描尺寸 */
+#define S_DATA_MAX 88                    /* 单条数据上限（needle 窗口 ±44B） */
+
+struct srec {
+    ulong_t ts; u32_t pid; int fd; u32_t seq;
+    u32_t hit_off; u16_t hit_len; u16_t needle_id;
+    char data[S_DATA_MAX];
+};
+static struct srec sbuf[SBUF_N];
+static struct srec spin[SPIN_N];
+static volatile ulong_t s_head = 0, s_scans = 0, s_hits = 0, s_drops = 0, s_pins = 0;
+static volatile int s_lock = 0, s_scanning = 0;
+/* 每种 needle 的 pin 是否已占（按 needle_id 索引） */
+static volatile int spin_used[16];
+/* 每(pid,fd)扫描节流计数：复用一个小 hash 表 */
+#define S_THROTTLE_N 256
+static volatile u32_t s_throttle[S_THROTTLE_N];
+
+/* needle 表（实测恒丰 FACCESS/检测链的特征；id 用于 pin 去重 + status 可读） */
+struct needle_def { const char *s; int len; };
+static const struct needle_def needles[] = {
+    {"frida-agent", 11}, {"re.frida", 8}, {"frida", 5}, {"gum-js", 6},
+    {"magisk", 6}, {"xposed", 6}, {"substrate", 9}, {"inject_ini", 10},
+    {"TracerPid", 9}, {"/data/local/tmp", 15}, {".kill", 5}, {".ss", 3},
+};
+#define NEEDLE_N ((int)(sizeof(needles)/sizeof(needles[0])))
+
+static inline void s_lock_a(void) { while (__atomic_test_and_set(&s_lock, __ATOMIC_ACQUIRE)) {} }
+static inline void s_lock_r(void) { __atomic_clear(&s_lock, __ATOMIC_RELEASE); }
+static unsigned int s_hash(u32_t pid, int fd) {
+    return (pid * 2654435761u + (u32_t)fd) & (S_THROTTLE_N - 1);
+}
+/* 锁内：只做 memcpy 入环 + 推进索引，绝不 nofault（风险审查硬约束） */
+static void s_emit(const struct srec *r, int pin) {
+    s_lock_a();
+    if (pin && r->needle_id < 16 && !spin_used[r->needle_id]) {
+        spin[s_pins % SPIN_N] = *r;   /* 每种 needle 首命中锁一条，永不覆盖 */
+        spin_used[r->needle_id] = 1; s_pins++;
+    } else {
+        sbuf[s_head % SBUF_N] = *r;   /* 环形覆盖最旧 */
+        s_head++;
+    }
+    s_lock_r();
+}
+
+/* needle 扫描：锁外分块 nofault 读用户 buffer，命中则构造 srec 入 sbuf。
+ * 硬约束（风险审查）：①全部 nofault 在 s_lock 之外；②不在用户 buffer 写任何字节；
+ * ③单次扫描上限 8 命中、块数上限，防 1.4MB maps 拖垮热路径；④原子防重入。 */
 
 struct bw_evt {
     ulong_t ts;
@@ -199,6 +251,52 @@ static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
 static long (*nofault_read_p)(void *, const void *, unsigned long) = 0;
 static ulong_t *jiffies_p = 0;
+
+static void s_scan_buffer(u32_t pid, int fd, const char *ubuf, long n) {
+    if (!ubuf || n <= 0 || !nofault_read_p) return;
+    if (fuse_tripped || target_uid == UID_SILENT) return;          /* auto-silent 门控 */
+    u32_t uid = getuid_p ? (u32_t)getuid_p() : 0;
+    if (target_uid && uid != target_uid) return;                   /* uid 门控 */
+    if (__atomic_test_and_set(&s_scanning, __ATOMIC_ACQUIRE)) return;  /* 防重入 */
+    if (n > SBUF_BYTES) n = SBUF_BYTES;   /* 上限：256KB，防超大 buffer */
+    __atomic_add_fetch(&s_scans, 1, __ATOMIC_RELAXED);
+
+    char chunk[S_CHUNK + 64];   /* 块 + 64B 重叠（needle ≤15B，跨块不漏） */
+    long off = 0;
+    int emitted = 0;
+    while (off < n && emitted < 8) {
+        long want = n - off;
+        if (want > S_CHUNK) want = S_CHUNK;
+        if (nofault_read_p(chunk, ubuf + off, (unsigned long)want) != 0) break;
+        /* 在 chunk 内找 needle（内核栈临时缓冲比对，不改用户 buffer） */
+        for (int ni = 0; ni < NEEDLE_N && emitted < 8; ni++) {
+            const char *nd = needles[ni].s; int nl = needles[ni].len;
+            if (nl > want) continue;
+            for (int p = 0; p <= want - nl; p++) {
+                int hit = 1;
+                for (int k = 0; k < nl; k++) { if (chunk[p+k] != nd[k]) { hit = 0; break; } }
+                if (!hit) continue;
+                /* 命中：构造 srec，数据取命中点前 40B + 后 48B（≤88B） */
+                struct srec r;
+                for (int z = 0; z < (int)sizeof(r); z++) ((char*)&r)[z] = 0;
+                r.ts = jiffies_p ? *jiffies_p : 0; r.pid = pid; r.fd = fd;
+                r.hit_off = (u32_t)(off + p); r.hit_len = (u16_t)nl; r.needle_id = (u16_t)ni;
+                int ds = p - 40; if (ds < 0) ds = 0;
+                long take = want - ds; if (take > S_DATA_MAX) take = S_DATA_MAX;
+                if (take > 0 && nofault_read_p(r.data, ubuf + off + ds, (unsigned long)take) == 0) {
+                    s_emit(&r, 1);            /* pin 首命中 */
+                    __atomic_add_fetch(&s_hits, 1, __ATOMIC_RELAXED);
+                    emitted++;
+                }
+                break;   /* 同一块同 needle 只记一次 */
+            }
+        }
+        off += want - 64;   /* 64B 重叠，跨块 needle 不漏 */
+        if (off < 0) off = 0;
+    }
+    __atomic_clear(&s_scanning, __ATOMIC_RELEASE);
+}
+
 static int comm_off = -1;
 static int compat_arm64 = 0;
 static int regs_mode = 0;
@@ -696,6 +794,8 @@ static void on_openat_after(hook_fargs4_t *a, void *ud) {
 static void on_read(hook_fargs3_t *a, void *ud) {
     (void)ud;
     a->local.data0 = 0;   /* PROC_READ after 采样标志，before 无条件清零 */
+    a->local.data4 = 0;   /* v5.6.1: needle scan 输入，before 无条件清零（防残留误扫） */
+    a->local.data5 = 0;
     int fd = (int)sysarg(a, 0);
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int slot = -1;
@@ -713,6 +813,10 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             u32_t nsamp = 0, done = 0;
             int last_len = -1;
             int rdlen = (int)sysarg(a, 2);
+            /* v5.6.1: needle 过滤采样输入——所有大块读(含 maps/proc/so)存 buf/fd 到
+             * data4/data5，与 PROC_READ 的 data0-3 独立，互不干扰。after 里先 scan 再走原逻辑。 */
+            a->local.data4 = (rdlen >= 64) ? (ulong_t)sysarg(a, 1) : 0;
+            a->local.data5 = (rdlen >= 64) ? (ulong_t)fd : 0;
             fd_note_read(pid, fd, &reads, &nsamp, rdlen, &done, &last_len,
                          path, sizeof(path));
             /* v5.5 修复：未登记路径 fd 的重复短读单独节流。
@@ -821,7 +925,18 @@ static void on_read(hook_fargs3_t *a, void *ud) {
  * 累加 64 次成连续 64B（TracerPid 行 / 端口行 / 线程名都这样逐字节读出）。 */
 static void on_read_after(hook_fargs3_t *a, void *ud) {
     (void)ud;
-    if (!a->local.data0) return;              /* before 未标记，跳过 */
+    /* v5.6.1: needle 过滤采样——先于 PROC_READ 判断，独立走 data4/data5。
+     * 节流：每 (pid,fd) 每 S_SCAN_EVERY(256) 次大块读才扫一次，防 1.4MB maps 洪水。 */
+    if (a->local.data4) {
+        long sn = (long)a->ret;
+        u32_t spid = getpid_p ? (u32_t)getpid_p() : 0;
+        int sfd = (int)a->local.data5;
+        unsigned int sh = s_hash(spid, sfd);
+        u32_t sc = __atomic_add_fetch(&s_throttle[sh], 1, __ATOMIC_RELAXED);
+        if (sn >= 64 && (sc & (S_SCAN_EVERY - 1)) == 1)   /* 每256次扫1次(首次=1) */
+            s_scan_buffer(spid, sfd, (const char *)a->local.data4, sn);
+    }
+    if (!a->local.data0) return;              /* before 未标记，跳过 PROC_READ */
     long n = (long)a->ret;
     if (n <= 0 || !nofault_read_p) return;
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
@@ -1252,6 +1367,14 @@ static void ring_clear(void) {
         __atomic_store_n(&sr_pid[i], 0, __ATOMIC_RELAXED);
         __atomic_store_n(&sr_fd[i], 0, __ATOMIC_RELAXED);
     }
+    /* v5.6.1: needle 采样状态全清（规则23: clear 不留旧基线） */
+    __atomic_store_n(&s_head, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_scans, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_hits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_pins, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_drops, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < S_THROTTLE_N; i++) __atomic_store_n(&s_throttle[i], 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < 16; i++) __atomic_store_n(&spin_used[i], 0, __ATOMIC_RELAXED);
     for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
     bw_lock_r();
     fd_table_clear();
@@ -1309,6 +1432,12 @@ void bbw_ctl(const char *args, char *out, int outlen) {
             pr_info("[KPMMON] sr active=%d total=%lu top_pid=%u top_fd=%u top_n=%lu (真实短读次数,未压缩)",
                     active, sr_total, top_pid, top_fd, sr_top);
         }
+        /* v5.6.1: needle 过滤采样状态（第一步无 dump，靠计数验证采样在干活） */
+        pr_info("[KPMMON] sample scans=%lu hits=%lu pins=%lu head=%lu needle_types=%d (needle-filter sparse)",
+                __atomic_load_n(&s_scans, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_hits, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_pins, __ATOMIC_RELAXED),
+                __atomic_load_n(&s_head, __ATOMIC_RELAXED), NEEDLE_N);
     }
     if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
 }
@@ -1331,14 +1460,13 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.6.0-probe init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.6.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
             comm_off, compat_arm64);
-    probe_sbuf[0] = 0x5a; probe_sbuf[PROBE_BYTES - 1] = 0xa5;  /* touch 首尾，确认 BSS 可写 */
-    probe_touch = (probe_sbuf[0] == 0x5a && probe_sbuf[PROBE_BYTES - 1] == 0xa5) ? 1 : 0;
-    pr_info("[KPMMON] BSS probe: size=%dKB touch=%d (1=可写,加载成功)", PROBE_BYTES / 1024, probe_touch);
+    pr_info("[KPMMON] sampling: sbuf=%dKB pin=%dKB needles=%d (needle-filter sparse, no dump)",
+            SBUF_BYTES / 1024, SPIN_BYTES / 1024, NEEDLE_N);
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
@@ -1351,12 +1479,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.6.0probe-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.6.1-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.6.0-probe exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.6.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
