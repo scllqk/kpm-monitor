@@ -1,4 +1,4 @@
-/* kpm-monitor v5.6.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.6.2 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -100,7 +100,7 @@ enum {
 #define EVT_N    4096
 #define PAYLOAD  88
 
-/* ===== v5.6.1: needle 过滤式稀疏采样（第一步：逻辑+计数，无 dump 通道） =====
+/* ===== v5.6.2: needle 过滤式稀疏采样（第一步：逻辑+计数，无 dump 通道） =====
  * 只把命中注入特征 needle 的 ±窗口写独立 sbuf，绕开 evt_put/bw_lock/fuse/dedup。
  * 独立 s_lock 只护索引；nofault 全在锁外做；环形覆盖最旧 + pin 区首命中锁定。
  * BSS 已由 v5.6.0-probe 实测 ~1MB 可加载，这里把占位换成真实结构。 */
@@ -250,10 +250,13 @@ static long (*getpid_p)(void) = 0;
 static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
 static long (*nofault_read_p)(void *, const void *, unsigned long) = 0;
+/* v5.6.2: 用户 buffer 安全读取——strncpy_from_user_nofault 在 PAN 下可用，
+ * 返回拷贝字节数(>0 成功 / <0 失败)。probe_kernel_read 读用户地址会 EFAULT。 */
+static long (*user_read_p)(char *, const void *, long) = 0;
 static ulong_t *jiffies_p = 0;
 
 static void s_scan_buffer(u32_t pid, int fd, const char *ubuf, long n) {
-    if (!ubuf || n <= 0 || !nofault_read_p) return;
+    if (!ubuf || n <= 0 || !user_read_p) return;
     if (fuse_tripped || target_uid == UID_SILENT) return;          /* auto-silent 门控 */
     u32_t uid = getuid_p ? (u32_t)getuid_p() : 0;
     if (target_uid && uid != target_uid) return;                   /* uid 门控 */
@@ -267,7 +270,10 @@ static void s_scan_buffer(u32_t pid, int fd, const char *ubuf, long n) {
     while (off < n && emitted < 8) {
         long want = n - off;
         if (want > S_CHUNK) want = S_CHUNK;
-        if (nofault_read_p(chunk, ubuf + off, (unsigned long)want) != 0) break;
+        /* strncpy_from_user_nofault: >0=拷贝字节数, <0=失败 */
+        long got = user_read_p(chunk, ubuf + off, want);
+        if (got <= 0) break;
+        if (got < want) want = got;   /* 实际拷贝长度 */
         /* 在 chunk 内找 needle（内核栈临时缓冲比对，不改用户 buffer） */
         for (int ni = 0; ni < NEEDLE_N && emitted < 8; ni++) {
             const char *nd = needles[ni].s; int nl = needles[ni].len;
@@ -283,7 +289,7 @@ static void s_scan_buffer(u32_t pid, int fd, const char *ubuf, long n) {
                 r.hit_off = (u32_t)(off + p); r.hit_len = (u16_t)nl; r.needle_id = (u16_t)ni;
                 int ds = p - 40; if (ds < 0) ds = 0;
                 long take = want - ds; if (take > S_DATA_MAX) take = S_DATA_MAX;
-                if (take > 0 && nofault_read_p(r.data, ubuf + off + ds, (unsigned long)take) == 0) {
+                if (take > 0 && user_read_p(r.data, ubuf + off + ds, take) > 0) {
                     s_emit(&r, 1);            /* pin 首命中 */
                     __atomic_add_fetch(&s_hits, 1, __ATOMIC_RELAXED);
                     emitted++;
@@ -794,7 +800,7 @@ static void on_openat_after(hook_fargs4_t *a, void *ud) {
 static void on_read(hook_fargs3_t *a, void *ud) {
     (void)ud;
     a->local.data0 = 0;   /* PROC_READ after 采样标志，before 无条件清零 */
-    a->local.data4 = 0;   /* v5.6.1: needle scan 输入，before 无条件清零（防残留误扫） */
+    a->local.data4 = 0;   /* v5.6.2: needle scan 输入，before 无条件清零（防残留误扫） */
     a->local.data5 = 0;
     int fd = (int)sysarg(a, 0);
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
@@ -813,7 +819,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             u32_t nsamp = 0, done = 0;
             int last_len = -1;
             int rdlen = (int)sysarg(a, 2);
-            /* v5.6.1: needle 过滤采样输入——所有大块读(含 maps/proc/so)存 buf/fd 到
+            /* v5.6.2: needle 过滤采样输入——所有大块读(含 maps/proc/so)存 buf/fd 到
              * data4/data5，与 PROC_READ 的 data0-3 独立，互不干扰。after 里先 scan 再走原逻辑。 */
             a->local.data4 = (rdlen >= 64) ? (ulong_t)sysarg(a, 1) : 0;
             a->local.data5 = (rdlen >= 64) ? (ulong_t)fd : 0;
@@ -925,7 +931,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
  * 累加 64 次成连续 64B（TracerPid 行 / 端口行 / 线程名都这样逐字节读出）。 */
 static void on_read_after(hook_fargs3_t *a, void *ud) {
     (void)ud;
-    /* v5.6.1: needle 过滤采样——先于 PROC_READ 判断，独立走 data4/data5。
+    /* v5.6.2: needle 过滤采样——先于 PROC_READ 判断，独立走 data4/data5。
      * 节流：每 (pid,fd) 每 S_SCAN_EVERY(256) 次大块读才扫一次，防 1.4MB maps 洪水。 */
     if (a->local.data4) {
         long sn = (long)a->ret;
@@ -1367,7 +1373,7 @@ static void ring_clear(void) {
         __atomic_store_n(&sr_pid[i], 0, __ATOMIC_RELAXED);
         __atomic_store_n(&sr_fd[i], 0, __ATOMIC_RELAXED);
     }
-    /* v5.6.1: needle 采样状态全清（规则23: clear 不留旧基线） */
+    /* v5.6.2: needle 采样状态全清（规则23: clear 不留旧基线） */
     __atomic_store_n(&s_head, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s_scans, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s_hits, 0, __ATOMIC_RELAXED);
@@ -1432,7 +1438,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
             pr_info("[KPMMON] sr active=%d total=%lu top_pid=%u top_fd=%u top_n=%lu (真实短读次数,未压缩)",
                     active, sr_total, top_pid, top_fd, sr_top);
         }
-        /* v5.6.1: needle 过滤采样状态（第一步无 dump，靠计数验证采样在干活） */
+        /* v5.6.2: needle 过滤采样状态（第一步无 dump，靠计数验证采样在干活） */
         pr_info("[KPMMON] sample scans=%lu hits=%lu pins=%lu head=%lu needle_types=%d (needle-filter sparse)",
                 __atomic_load_n(&s_scans, __ATOMIC_RELAXED),
                 __atomic_load_n(&s_hits, __ATOMIC_RELAXED),
@@ -1451,6 +1457,8 @@ void bbw_install(void) {
     nofault_read_p = (typeof(nofault_read_p))kallsyms_lookup_name("copy_from_kernel_nofault");
     if (!nofault_read_p)
         nofault_read_p = (typeof(nofault_read_p))kallsyms_lookup_name("probe_kernel_read");
+    /* v5.6.2: 用户 buffer 采样专用——strncpy_from_user_nofault（PAN 安全） */
+    user_read_p = (typeof(user_read_p))kallsyms_lookup_name("strncpy_from_user_nofault");
     if (!copy_to_user_p) {
         copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
         c2u_raw = 1;
@@ -1460,7 +1468,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.6.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.6.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1479,12 +1487,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.6.1-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.6.2-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.6.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.6.2 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
