@@ -1190,30 +1190,44 @@ static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
     d[k] = 0;
     evt_put(BW_PTRACE_RET, d, PAYLOAD);
 }
-/* v5.5.3: 信号类事件附 pc（触发 kill 的用户态返回地址，用于 KILL_SITE 取证）。
- * pc = pt_regs.pc @ offset 0x100（arm64 struct pt_regs: regs[31]|sp|pc|pstate）。
- * 纯只读取寄存器，不碰用户 buffer / 锁 / 账本。 */
-static ulong_t kill_pc(void *f) {
-    if (!regs_mode) return 0;
+/* v5.5.4: 信号类事件附用户态调用栈寄存器（pc/lr/fp/sp），用于 KILL_SITE 调用者回溯。
+ * arm64 struct pt_regs: regs[31]@0x00..0xF7 | sp@0xF8 | pc@0x100 | pstate@0x108。
+ *   pc = +0x100  svc/kill 返回地址
+ *   lr = +0xF0   x30, bl/blr 的下一条 → 直接调用者（减指令长度即调用点）
+ *   fp = +0xE8   x29, AArch64 帧指针 → 可沿 [fp]/[fp+8] 回溯更上层（本次不解引用）
+ *   sp = +0xF8   用户栈顶（供离线核对）
+ * 纯读内核 pt_regs 现成寄存器值：零 nofault_read、零用户 buffer、零锁、零账本变化。
+ * KILL 类原有 sig_cap=256 硬上限，payload 16B→44B，最大 11KB，零流量增量。 */
+struct kill_site { ulong_t pc, lr, fp, sp; };
+static struct kill_site kill_regs(void *f) {
+    struct kill_site k = {0, 0, 0, 0};
+    if (!regs_mode) return k;
     ulong_t regs = ((hook_fargs8_t *)f)->arg0;
-    if (!regs || regs < 0xffff000000000000UL) return 0;
-    return *(ulong_t *)((char *)regs + 0x100);
+    if (!regs || regs < 0xffff000000000000UL) return k;
+    k.pc = *(ulong_t *)((char *)regs + 0x100);
+    k.lr = *(ulong_t *)((char *)regs + 0xF0);
+    k.fp = *(ulong_t *)((char *)regs + 0xE8);
+    k.sp = *(ulong_t *)((char *)regs + 0xF8);
+    return k;
 }
-static void sig_evt(u16_t type, long pid, long tid, ulong_t sig, ulong_t pc) {
+static void sig_evt(u16_t type, long pid, long tid, ulong_t sig, struct kill_site k) {
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)pid;
     *(int *)&d[4] = (int)tid;
     *(int *)&d[8] = (int)sig;
-    *(ulong_t *)&d[12] = pc;
+    *(ulong_t *)&d[12] = k.pc;
+    *(ulong_t *)&d[20] = k.lr;
+    *(ulong_t *)&d[28] = k.fp;
+    *(ulong_t *)&d[36] = k.sp;
     /* v5.2: 信号类绕过 uid 门控(全 uid 记)，是洪水大头。前 256 条完整保留
      * (谁杀了目标/自杀信号的证据)，超额重复脉冲在入口就丢，不进锁+hash。 */
     if (++sig_cap_kill > SIG_CAP_KILL) return;
-    evt_put(type, d, 16);
+    evt_put(type, d, 44);   /* v5.5.4: pc/lr/fp/sp 四寄存器 (12+32=44B) */
 }
-static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_pc(a)); }
-static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_pc(a)); }
-static void on_tkill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_pc(a)); }
+static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
+static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a)); }
+static void on_tkill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
 static void on_exit_group(hook_fargs1_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
@@ -1221,8 +1235,8 @@ static void on_exit_group(hook_fargs1_t *a, void *ud) {
     if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
     evt_put(BW_EXIT_GROUP, d, 4);
 }
-static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_pc(a)); }
-static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_pc(a)); }
+static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
+static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
 struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; };
