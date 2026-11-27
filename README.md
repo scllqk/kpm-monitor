@@ -93,6 +93,8 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 > **v5.6.0–v5.6.3 已废弃并回滚（2026-11-26）**：这四版尝试"needle 过滤式稀疏采样"——想在 KPM 层读出壳读到的字节内容。真机结论：(1) 恒丰逐字节读、单次 ret=1，采样累加凑不满 64B，真实场景 `scans=0`，目标未达成；(2) v5.6.3 把 `strncpy_from_user_nofault` 放进 `bw_lock_a()` 自旋锁内调用，原子上下文触发软锁死，设备卡死重启。根因是"壳读到的字节有何意义"属观测层次天花板——needle 比较在 so/VMP 内部完成、不经 syscall，KPM 看不见；判决证据应走静态逆向，非内核采样。当前版本已回到稳定的 **v5.5.1**（纯只读监视器），仓库/release/设备一致。
 
+- 5.5.3（2026-11-27，**KILL_SITE pc 取证**）：信号类事件（KILL/TGKILL/TKILL/SIGQUEUE/TGSIGQUEUE）payload 从 12B 扩到 16B，附 `pc@12`——触发 kill 的用户态返回地址（arm64 `pt_regs.pc@0x100`），用于确认 so 内到底哪个 kill gate 是致死点。纯只读取 pt_regs，不动用户 buffer/锁/账本/节流。解码器 KILL 行显示 `pc=0x…`。配合 maps 换算可得 libexec 内偏移，指导 JS 精准打单个 gate（避免盲改 94 个打乱 VMP 派发）。
+
 - 5.5.2（2026-11-26，**修正 ring 的 x 计数缩水**）：v5.5.0 的 sr_throttle 1/256 节流让被压制的短读不进 evt_put，ring 里 BW_READ 事件的 `x<N>（dedup 合并计数）只反映放行数、缩水约 256 倍，无法反映真实扫描强度。修复：dedup 落盘时，对"未登记路径短读"（BW_READ + rdlen∈[1,8] + path 空）用 sr_throttle[] 的真实累计次数替换显示的 n（clamp 到 u16，靠 sr_pid/sr_fd 归属校验防 hash 碰撞串号）。只改落盘显示值，不动 dedup/双账本/节流本身、零额外锁、不放宽节流。精确值仍见 status 的 `sr total/top_n`。
 
 - 5.5.1（2026-11-25，**status 暴露未登记短读精确计数**）：v5.5.0 的 1/256 节流会让 ring 的 x 计数缩水（x 只统计放过 evt_put 的次数），无法反映真实扫描强度。增强：新增与节流表并行的 `sr_pid[]/sr_fd[]` 记录槽归属，`status` 命令时扫描 1024 槽输出 `sr active=N total=N top_pid=N top_fd=N top_n=N`——**真实短读次数，未压缩**（每次短读都原子 ++，无论是否放行）。O(1024) 扫描只在用户敲 status 时执行，热路径零开销；clear 同步复位归属表。这样既保留 1/256 防熔断余量，又能看清"哪个 pid 的哪个 fd 被逐字节扫了多少次"。不动核心节流、双账本、auto-silent。

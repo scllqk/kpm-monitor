@@ -143,7 +143,12 @@ def decode_value(typ, d):
         return "fd=%d events=%d" % struct.unpack_from("<ii", d)
     if typ in (9,10,11,13,14):
         p,t,s = struct.unpack_from("<iiI", d)
-        return f"pid={p} tid={t} sig={s}({SIG.get(s,'?')})"
+        base = f"pid={p} tid={t} sig={s}({SIG.get(s,'?')})"
+        # v5.5.3: pc@12 (触发 kill 的用户态返回地址, KILL_SITE 取证)
+        pc = struct.unpack_from("<Q", d, 12)[0] if len(d) >= 20 else 0
+        if pc:
+            base += f" pc=0x{pc:x}"
+        return base
     if typ in (12,18):
         return "code=%d" % struct.unpack_from("<i", d)[0]
     if typ == 19:

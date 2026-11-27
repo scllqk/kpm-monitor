@@ -13,7 +13,7 @@
 #include "watch.h"
 
 KPM_NAME("kpm-monitor");
-KPM_VERSION("5.5.2");
+KPM_VERSION("5.5.3");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("ScllQk");
 KPM_DESCRIPTION("App syscall 监视器：路径/fd/网络/信号事件、maps/内容读取采样、崩溃倒推、自动熔断（只读不改）");
