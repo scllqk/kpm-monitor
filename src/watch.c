@@ -482,6 +482,7 @@ static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap�
 static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
 static ulong_t dbg_newhook_cap = 0;      /* v5.4: prctl/personality/kcmp 事件计数（独立 cap，clear 复位） */
 static ulong_t dbg_readlink_samp = 0;    /* v5.5.5: readlink 输出采样计数（独立 cap，clear 复位） */
+static ulong_t g_rl_diag = 0;            /* v5.5.5: 诊断打点计数（防 pr_info 洪水） */
 
 static void dedup_invalidate_slot(u32_t slot) {
     for (int i = 0; i < DEDUP_SLOTS; i++)
@@ -1007,6 +1008,13 @@ static void on_readlinkat_after(hook_fargs4_t *a, void *ud) {
     path_ret_after(a, ud);               /* 保留原 PATH_RET 返回值证据 */
     if (!a->local.data0) return;         /* before 未标记，跳过 */
     long n = (long)a->ret;
+    /* v5.5.5 诊断: 前 3 次 readlink-after 打点，确认采样条件（发布后可去掉） */
+    if (dbg_readlink_samp < 3 && g_rl_diag < 8) {
+        g_rl_diag++;
+        pr_info("[KPMMON-RL] d0=%lu d1=%lx ret=%ld nofault=%d cap=%lu",
+                a->local.data0, a->local.data1, n, nofault_read_p ? 1 : 0,
+                dbg_readlink_samp);
+    }
     if (n <= 0 || !nofault_read_p || !a->local.data1) return;
     if (dbg_readlink_samp >= BW_READLINK_SAMPLE_CAP) return;
     char s[PAYLOAD];
