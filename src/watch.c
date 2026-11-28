@@ -482,7 +482,6 @@ static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap�
 static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
 static ulong_t dbg_newhook_cap = 0;      /* v5.4: prctl/personality/kcmp 事件计数（独立 cap，clear 复位） */
 static ulong_t dbg_readlink_samp = 0;    /* v5.5.5: readlink 输出采样计数（独立 cap，clear 复位） */
-static ulong_t g_rl_diag = 0;            /* v5.5.5: 诊断打点计数（防 pr_info 洪水） */
 
 static void dedup_invalidate_slot(u32_t slot) {
     for (int i = 0; i < DEDUP_SLOTS; i++)
@@ -1008,22 +1007,26 @@ static void on_readlinkat_after(hook_fargs4_t *a, void *ud) {
     path_ret_after(a, ud);               /* 保留原 PATH_RET 返回值证据 */
     if (!a->local.data0) return;         /* before 未标记，跳过 */
     long n = (long)a->ret;
-    /* v5.5.5 诊断: 前 3 次 readlink-after 打点，确认采样条件（发布后可去掉） */
-    if (dbg_readlink_samp < 3 && g_rl_diag < 8) {
-        g_rl_diag++;
-        pr_info("[KPMMON-RL] d0=%lu d1=%lx ret=%ld nofault=%d cap=%lu",
-                a->local.data0, a->local.data1, n, nofault_read_p ? 1 : 0,
-                dbg_readlink_samp);
-    }
-    if (n <= 0 || !nofault_read_p || !a->local.data1) return;
+    if (n <= 0 || !a->local.data1) return;
     if (dbg_readlink_samp >= BW_READLINK_SAMPLE_CAP) return;
     char s[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
     int take = (int)n;
-    if (take > 64) take = 64;            /* target 通常 <64B，截断保护 */
-    if (nofault_read_p(s + 24, (const char *)a->local.data1, take) != 0) return;
+    if (take > 63) take = 63;            /* 留1字节给 strncpy 的 NUL */
+    int got = 0;
+    /* v5.5.6 根因修复: readlink 输出 buf 是用户态地址, copy_from_kernel_nofault
+     * 在 PAN 内核上读用户地址返回 -EFAULT -> 采样永远失败。改用 strncpy_from_user
+     * (读用户地址的正确 API, KPM 已解析该符号, bbw_copy_path 在用)。 */
+    if (strncpy_from_user_p) {
+        got = strncpy_from_user_p(s + 24, (const char *)a->local.data1, take);
+        if (got < 0) return;
+    } else if (nofault_read_p) {
+        if (nofault_read_p(s + 24, (const char *)a->local.data1, take) != 0) return;
+        got = take;
+    } else return;
+    if (got <= 0) return;
     *(int *)&s[0] = (int)(getpid_p ? getpid_p() : 0);
-    *(int *)&s[4] = take;
+    *(int *)&s[4] = got;
     const char *pp = (const char *)&a->local.data2;   /* 输入路径前 12B */
     for (int i = 0; i < 12 && pp[i]; i++) s[8 + i] = pp[i];
     dbg_readlink_samp++;
