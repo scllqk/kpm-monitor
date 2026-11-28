@@ -25,7 +25,7 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
      30:"PATH_RET", 31:"CLONE_THREAD",
      32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE",
-     37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"READLINK_SAMPLE"}
+     37:"PRCTL", 38:"PERSON", 39:"KCMP"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -56,29 +56,20 @@ def decode_value(typ, d):
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
         hit = " <<<NEEDLE" if any(nd.encode() in raw for nd in NEEDLES) else ""
         return f"fd={fd} len={ln} off={off} path={path!r} hex={raw.hex()} ascii={sample}{hit}"
-    if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|path(12)@13|statxmask(4)@30
+    if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|statxmask(4)@12|path(60)@16
         ot = struct.unpack_from("<i", d)[0]
         ret = struct.unpack_from("<q", d, 4)[0]
-        path = d[13:25].rstrip(b"\0").decode(errors="replace")
+        path = d[16:76].rstrip(b"\0").decode(errors="replace")
         flag = " <== HIT(exists)" if ret == 0 else (" <== MISS(ENOENT)" if ret == -2 else "")
         extra = ""
         if ot == 22:  # STATX: 解 mask 里的反篡改字段
-            mask = struct.unpack_from("<i", d, 30)[0]
+            mask = struct.unpack_from("<i", d, 12)[0]
             bits = []
             if mask & 0x800: bits.append("BTIME")   # 创建时间
             if mask & 0x040: bits.append("CTIME")   # 状态改变时间
             if mask & 0x200: bits.append("SIZE")    # 大小
             if bits: extra = f" mask=0x{mask:x}({'+'.join(bits)}) <== ANTI-TAMPER"
         return f"{T.get(ot,'?')}({ot}) ret={ret} path={path!r}{flag}{extra}"
-    if typ == 40:  # READLINK_SAMPLE: pid(4)|take(4)@4|inpath(12)@8|target(64)@24
-        pid = struct.unpack_from("<i", d)[0]
-        take = struct.unpack_from("<i", d, 4)[0]
-        inpath = d[8:20].rstrip(b"\0").decode(errors="replace")
-        target = d[24:24 + max(0, min(take, 64))].rstrip(b"\0").decode(errors="replace")
-        flag = ""
-        low = target.lower()
-        if "frida" in low or "gum" in low or "socket:" in low: flag = " <<<SUSPECT"
-        return f"pid={pid} take={take} in={inpath!r} -> target={target!r}{flag}"
     if typ == 31:  # CLONE_THREAD: flags(8)
         fl = struct.unpack_from("<Q", d)[0]
         return f"flags=0x{fl:x} (CLONE_THREAD)"

@@ -85,10 +85,8 @@ enum {
     BW_PREAD_SAMPLE = 36,  /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
     BW_PRCTL = 37,         /* v5.4: prctl — PR_SET_DUMPABLE/PR_SET_NAME/PR_SET_SECCOMP（壳改自身状态逃避检测） */
     BW_PERSONALITY = 38,   /* v5.4: personality — ADDR_NO_RANDOMIZE（反 ASLR/反模拟器） */
-    BW_KCMP = 39,          /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
-    BW_READLINK_SAMPLE = 40 /* v5.5.5: readlinkat 输出 target 采样（fd/2 指向 socket:/pipe: 判定） */
+    BW_KCMP = 39           /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
 };
-#define BW_READLINK_SAMPLE_CAP 256u  /* v5.5.5: readlink 采样独立 cap，防定点重复读耗光预算 */
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
 #define BW_PREAD_SAMPLE_CAP 256   /* v5.1: pread 采样独立 cap，256 块=16KB，不挤爆 ring */
@@ -481,7 +479,6 @@ static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
 static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap，clear 复位） */
 static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
 static ulong_t dbg_newhook_cap = 0;      /* v5.4: prctl/personality/kcmp 事件计数（独立 cap，clear 复位） */
-static ulong_t dbg_readlink_samp = 0;    /* v5.5.5: readlink 输出采样计数（独立 cap，clear 复位） */
 
 static void dedup_invalidate_slot(u32_t slot) {
     for (int i = 0; i < DEDUP_SLOTS; i++)
@@ -508,7 +505,7 @@ static int uid_wanted(u32_t uid, u16_t type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
     case BW_SOCKET: case BW_CONNECT: case BW_SENDTO: case BW_GETDENTS:
     case BW_STATX: case BW_READ: case BW_READS: case BW_CLOSE: case BW_OPENAT2:
-    case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT: case BW_READLINK_SAMPLE:
+    case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT:
         return uid > 10000;
     default:
         return 1;
@@ -913,9 +910,9 @@ static void path_ret_after(hook_fargs4_t *a, void *ud) {
     *(int *)&d[0] = (int)a->local.data0;       /* 原 syscall 类型 */
     *(long *)&d[4] = (long)a->ret;             /* 返回值：0=命中/存在, -ENOENT=不存在 */
     const char *p = (const char *)&a->local.data2;
-    for (int i = 0; i < 12 && p[i]; i++) d[13 + i] = p[i];   /* path 前 12B */
-    if ((int)a->local.data0 == BW_STATX)                    /* v5.1: statx mask 塞进空闲 d[30] */
-        *(int *)&d[30] = (int)a->local.data1;
+    for (int i = 0; i < 60 && p[i]; i++) d[16 + i] = p[i];   /* v5.5.5: path 前 12B → 60B（修复 /proc/32429/ 截断） */
+    if ((int)a->local.data0 == BW_STATX)                    /* v5.5.5: statx mask 从 d[30] 挪到 d[12]，给长路径让位 */
+        *(int *)&d[12] = (int)a->local.data1;
     evt_put(BW_PATH_RET, d, PAYLOAD);
 }
 
@@ -991,46 +988,9 @@ static void on_getdents_after(hook_fargs3_t *a, void *ud) {
     }
 }
 static void on_readlinkat(hook_fargs4_t *a, void *ud) {
-    (void)ud; a->local.data0 = 0; a->local.data1 = 0; char b[96];
+    (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) {
-        evt_put(BW_READLINKAT, b, 0);
-        path_ret_before(&a->local, BW_READLINKAT, b);
-        a->local.data1 = sysarg(a, 2);   /* v5.5.5: readlink 输出 buf，after 采样 target */
-    }
-}
-/* v5.5.5 readlinkat after: 采样输出 target（fd/2 指向 socket:[x]/pipe:[x]/路径）。
- * before 已把 path 存 data2..7、输出 buf 存 data1；after 里 ret = 写入字节数。
- * 先调用原 path_ret_after 保留返回值证据，再读输出 buf 发 BW_READLINK_SAMPLE。
- * 只读、不改参数/返回值；独立 cap 防定点重复读耗光预算。 */
-static void on_readlinkat_after(hook_fargs4_t *a, void *ud) {
-    path_ret_after(a, ud);               /* 保留原 PATH_RET 返回值证据 */
-    if (!a->local.data0) return;         /* before 未标记，跳过 */
-    long n = (long)a->ret;
-    if (n <= 0 || !a->local.data1) return;
-    if (dbg_readlink_samp >= BW_READLINK_SAMPLE_CAP) return;
-    char s[PAYLOAD];
-    for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
-    int take = (int)n;
-    if (take > 63) take = 63;            /* 留1字节给 strncpy 的 NUL */
-    int got = 0;
-    /* v5.5.6 根因修复: readlink 输出 buf 是用户态地址, copy_from_kernel_nofault
-     * 在 PAN 内核上读用户地址返回 -EFAULT -> 采样永远失败。改用 strncpy_from_user
-     * (读用户地址的正确 API, KPM 已解析该符号, bbw_copy_path 在用)。 */
-    if (strncpy_from_user_p) {
-        got = strncpy_from_user_p(s + 24, (const char *)a->local.data1, take);
-        if (got < 0) return;
-    } else if (nofault_read_p) {
-        if (nofault_read_p(s + 24, (const char *)a->local.data1, take) != 0) return;
-        got = take;
-    } else return;
-    if (got <= 0) return;
-    *(int *)&s[0] = (int)(getpid_p ? getpid_p() : 0);
-    *(int *)&s[4] = got;
-    const char *pp = (const char *)&a->local.data2;   /* 输入路径前 12B */
-    for (int i = 0; i < 12 && pp[i]; i++) s[8 + i] = pp[i];
-    dbg_readlink_samp++;
-    evt_put(BW_READLINK_SAMPLE, s, PAYLOAD);
+    b[95] = 0; if (path_interesting(b)) { evt_put(BW_READLINKAT, b, 0); path_ret_before(&a->local, BW_READLINKAT, b); }
 }
 static void on_faccessat(hook_fargs3_t *a, void *ud) {
     (void)ud; a->local.data0 = 0; char b[96];
@@ -1289,7 +1249,7 @@ static struct hook_ent ents[] = {
     {"sys_connect", 3, on_connect, 0, 0, 0},
     {"sys_sendto", 6, on_sendto, 0, 0, 0},
     {"sys_getdents64", 3, on_getdents, on_getdents_after, 0, 0},
-    {"sys_readlinkat", 4, on_readlinkat, on_readlinkat_after, 0, 0},
+    {"sys_readlinkat", 4, on_readlinkat, path_ret_after, 0, 0},
     {"sys_faccessat", 3, on_faccessat, path_ret_after, 0, 0},
     {"sys_newfstatat", 4, on_fstatat, path_ret_after, 0, 0},
     {"sys_execve", 3, on_execve, 0, 0},
@@ -1322,7 +1282,6 @@ static void ring_clear(void) {
     dbg_pread_sample = 0; /* v5.1: clear 后 pread 采样计数复位 */
     dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
     dbg_newhook_cap = 0;      /* v5.4: clear 后 prctl/personality/kcmp 计数复位 */
-    dbg_readlink_samp = 0;    /* v5.5.5: clear 后 readlink 输出采样计数复位 */
     /* v5.5: 未登记短读节流表全部清零（规则23: clear 不留旧基线，否则首轮256次被吞） */
     for (int i = 0; i < FD_TABLE_N; i++) {
         __atomic_store_n(&sr_throttle[i], 0, __ATOMIC_RELAXED);
