@@ -25,7 +25,7 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
      30:"PATH_RET", 31:"CLONE_THREAD",
      32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE",
-     37:"PRCTL", 38:"PERSON", 39:"KCMP"}
+     37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
 PATHTYPES = {1,2,3,4,5,22,24}
@@ -56,6 +56,12 @@ def decode_value(typ, d):
         sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
         hit = " <<<NEEDLE" if any(nd.encode() in raw for nd in NEEDLES) else ""
         return f"fd={fd} len={ln} off={off} path={path!r} hex={raw.hex()} ascii={sample}{hit}"
+    if typ == 40:  # CALLER: tag(4)|pad(4)|pc(8)@8|lr(8)@16|path(64)@24
+        tag = struct.unpack_from("<i", d)[0]
+        pc, lr = struct.unpack_from("<QQ", d, 8)
+        path = d[24:].split(b"\0")[0].decode(errors="replace")
+        nm = {1: "OPENAT", 2: "GETDENTS"}.get(tag, str(tag))
+        return f"caller={nm} pc=0x{pc:x} lr=0x{lr:x} path={path}"
     if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|statxmask(4)@12|path(60)@16
         ot = struct.unpack_from("<i", d)[0]
         ret = struct.unpack_from("<q", d, 4)[0]

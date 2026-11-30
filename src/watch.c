@@ -85,7 +85,8 @@ enum {
     BW_PREAD_SAMPLE = 36,  /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
     BW_PRCTL = 37,         /* v5.4: prctl — PR_SET_DUMPABLE/PR_SET_NAME/PR_SET_SECCOMP（壳改自身状态逃避检测） */
     BW_PERSONALITY = 38,   /* v5.4: personality — ADDR_NO_RANDOMIZE（反 ASLR/反模拟器） */
-    BW_KCMP = 39           /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
+    BW_KCMP = 39,           /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
+    BW_CALLER = 40          /* v5.7: 路径类 syscall 的用户态调用者 (pc/lr) */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -505,7 +506,7 @@ static int uid_wanted(u32_t uid, u16_t type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
     case BW_SOCKET: case BW_CONNECT: case BW_SENDTO: case BW_GETDENTS:
     case BW_STATX: case BW_READ: case BW_READS: case BW_CLOSE: case BW_OPENAT2:
-    case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT:
+    case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT: case BW_CALLER:
         return uid > 10000;
     default:
         return 1;
@@ -667,6 +668,28 @@ static int uid_can_drain(void) {
 }
 
 /* ---------- syscall 钩子 ---------- */
+/* v5.7: 给路径类 syscall 附用户态调用者 pc/lr（pt_regs 现成，只读）。
+ * 只在 /proc/ 路径发，避免全量路径刷屏；payload: tag(4)|pad(4)|pc(8)|lr(8)|path(64)。 */
+static int path_is_proc(const char *p) {
+    const char *pre = "/proc/";
+    int i = 0;
+    if (!p) return 0;
+    while (pre[i]) { if (p[i] != pre[i]) return 0; i++; }
+    return 1;
+}
+static void caller_evt(int tag, const char *path, void *f) {
+    if (!regs_mode) return;
+    ulong_t regs = ((hook_fargs8_t *)f)->arg0;
+    if (!regs || regs < 0xffff000000000000UL) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = tag;
+    *(ulong_t *)&d[8] = *(ulong_t *)((char *)regs + 0x100);   /* pc */
+    *(ulong_t *)&d[16] = *(ulong_t *)((char *)regs + 0xF0);   /* lr */
+    int k = 24;
+    for (int i = 0; path && path[i] && k < PAYLOAD - 1; i++) d[k++] = path[i];
+    evt_put(BW_CALLER, d, PAYLOAD);
+}
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
     dbg_openat++;
@@ -675,6 +698,7 @@ static void on_openat(hook_fargs4_t *a, void *ud) {
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) { dbg_copyfail++; return; }
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_OPENAT, b, 0);
+    if (path_is_proc(b)) caller_evt(1, b, a);
     /* 路径打包进 local.data2..data7（48B）给 after hook 登记 fd->path */
     {
         char *p = (char *)&a->local.data2;
@@ -953,6 +977,12 @@ static void on_getdents(hook_fargs3_t *a, void *ud) {
     *(int *)&d[0] = (int)sysarg(a, 0);
     *(int *)&d[4] = (int)sysarg(a, 2);
     evt_put(BW_GETDENTS, d, 8);
+    {
+        char gp[64];
+        u32_t gpid = getpid_p ? (u32_t)getpid_p() : 0;
+        fd_get(gpid, (int)sysarg(a, 0), gp, sizeof(gp));
+        if (path_is_proc(gp)) caller_evt(2, gp, a);
+    }
     a->local.data0 = (ulong_t)sysarg(a, 1);   /* dirent buf，after 用 */
     a->local.data1 = (ulong_t)sysarg(a, 0);   /* fd */
 }
