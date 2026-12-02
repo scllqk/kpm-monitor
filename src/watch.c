@@ -1,8 +1,5 @@
-/* kpm-monitor v5.7.2 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.7.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
- * v5.7.2 (2026-12-02): 采样块偏移修正——MAPS_SAMPLE/READ_SAMPLE 的 start 字段
- *   从 reads-63 改为按累计字节数计算，修大块 read（reads=1）时 u64 下溢
- *   （解码器显示 maps_off=18446744073709551555）；内容与事件布局不变。
  * v5.7.1 (2026-12-02): 4.4 内核适配——BW_CALLER / KILL_SITE 在 4.4 改走
  *   _task_pt_reg(current)（sys_* 直参无 pt_regs 槽），4.19 仍走 fargs->arg0；
  *   sys_kcmp 在 4.4 改挂 hook_syscalln(272)，避开 8B weak stub 的 16B 写穿。
@@ -278,7 +275,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 /* ---------- fd -> 路径表（pid+fd 哈希） ---------- */
 #define FD_TABLE_N 1024
 #define FD_PATH_LEN 64
-struct fd_path { u32_t pid; int fd; ulong_t reads, bytes; u32_t nsamp, acc_n;
+struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
                  u32_t done, wanted; int last_len;   /* v4.9.x 降载：熔断 + 关心标记 + 长度缓存 */
                  char path[FD_PATH_LEN]; char acc[64]; };
 static struct fd_path fd_table[FD_TABLE_N];
@@ -322,7 +319,7 @@ static void fd_put(u32_t pid, int fd, const char *path) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == 0 || (e->pid == pid && e->fd == fd)) {
             e->pid = pid; e->fd = fd;
-            e->reads = 0; e->bytes = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
+            e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
             __atomic_store_n(&e->done, 0, __ATOMIC_RELEASE);
             /* v4.9.3: 只有值得采样的路径(read热路径才处理)，其余 fd 一律跳过
              * v5.2 注: 这里保持窄表(proc_sample_wanted)，不用 path_interesting 宽表——
@@ -356,9 +353,8 @@ static void fd_get(u32_t pid, int fd, char *out, int outlen) {
 /* 一次读取事件里同时取路径、递增读计数并决定是否采样（单锁，热路径省一次加锁） */
 static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
                          int len, u32_t *done, int *last_len,
-                         char *out, int outlen, ulong_t *bytes_before) {
+                         char *out, int outlen) {
     *reads = 0; *nsamp = 0; *done = 0; *last_len = -1;
-    if (bytes_before) *bytes_before = 0;
     if (out && outlen > 0) out[0] = 0;
     bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
@@ -370,8 +366,6 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
         *nsamp = e->nsamp;
         *done = e->done;
         *last_len = e->last_len;   /* 上一次长度（更新前），供节流判断 */
-        if (bytes_before) *bytes_before = e->bytes;   /* v5.7.2: 本次 read 的起始字节偏移 */
-        if (len > 0) e->bytes += (ulong_t)len;
         if (len > 0 && len != e->last_len) e->last_len = len;
         if (out && outlen > 0) {
             int k = 0;
@@ -386,8 +380,7 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
  * 上限 2048 条 = 128KB 连续 maps 原文；nofault 读取，不受 NUL 影响。 *
  * 注意：上限必须覆盖整个扫描周期，否则早期样本会被后续事件从 ring 挤出。 */
 static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
-                         char *out64, ulong_t *start, u32_t cap,
-                         ulong_t bytes_before) {
+                         char *out64, ulong_t *start, u32_t cap) {
     int ready = 0;
     if (!ubuf || len <= 0 || !nofault_read_p) return 0;
     bw_lock_a();
@@ -401,8 +394,7 @@ static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
             e->acc_n += (u32_t)take;
         if (e->acc_n == 64 && e->nsamp < cap) {
             for (int k = 0; k < 64; k++) out64[k] = e->acc[k];
-            /* v5.7.2: 用累计字节数算块起始偏移，替代 reads-63（大块读 reads=1 时下溢） */
-            *start = bytes_before + (ulong_t)take - 64;
+            *start = e->reads - 63;
             e->nsamp++;
             e->acc_n = 0;
             ready = 1;
@@ -426,8 +418,7 @@ static void fd_table_clear(void) {
     bw_lock_a();
     for (int i = 0; i < FD_TABLE_N; i++) {
         fd_table[i].pid = 0; fd_table[i].fd = 0;
-        fd_table[i].reads = 0; fd_table[i].bytes = 0;
-        fd_table[i].nsamp = 0; fd_table[i].acc_n = 0;
+        fd_table[i].reads = 0; fd_table[i].nsamp = 0; fd_table[i].acc_n = 0;
     }
     bw_lock_r();
 }
@@ -439,7 +430,7 @@ static void fd_table_clear(void) {
  * before hook 读 buf：逐字节 read 复用同一用户缓冲时，第 N 次读到的正是
  * 第 N-1 次写入的字节，64 次累加成连续 64B（MAPS_SAMPLE 已验证此机理）。 */
 #define RS_TABLE_N 512
-struct rs_acc { u32_t pid; int fd; u32_t reads, nsamp, acc_n; ulong_t bytes; char acc[64]; };
+struct rs_acc { u32_t pid; int fd; u32_t reads, nsamp, acc_n; char acc[64]; };
 static struct rs_acc rs_table[RS_TABLE_N];
 static unsigned int rs_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (RS_TABLE_N - 1);
@@ -449,7 +440,6 @@ static void rs_table_clear(void) {
     for (int i = 0; i < RS_TABLE_N; i++) {
         rs_table[i].pid = 0; rs_table[i].fd = 0;
         rs_table[i].reads = 0; rs_table[i].nsamp = 0; rs_table[i].acc_n = 0;
-        rs_table[i].bytes = 0;
     }
     bw_lock_r();
 }
@@ -468,19 +458,16 @@ static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
     if (!slot) { bw_lock_r(); return 0; }     /* 表满，静默丢弃 */
     if (slot->pid == 0) {
         slot->pid = pid; slot->fd = fd;
-        slot->reads = 0; slot->nsamp = 0; slot->acc_n = 0; slot->bytes = 0;
+        slot->reads = 0; slot->nsamp = 0; slot->acc_n = 0;
     }
     slot->reads++;
-    ulong_t bytes_before = slot->bytes;
-    if (len > 0) slot->bytes += (ulong_t)len;
     int space = 64 - (int)slot->acc_n;
     int take = len < space ? len : space;
     if (take > 0 && nofault_read_p(slot->acc + slot->acc_n, ubuf, take) == 0)
         slot->acc_n += (u32_t)take;
     if (slot->acc_n == 64 && slot->nsamp < cap) {
         for (int k = 0; k < 64; k++) out64[k] = slot->acc[k];
-        /* v5.7.2: 同 fd_acc_sample，按累计字节数给块起始偏移 */
-        *start = bytes_before + (ulong_t)take - 64;
+        *start = slot->reads - 63;
         slot->nsamp++;
         slot->acc_n = 0;
         ready = 1;
@@ -804,12 +791,12 @@ static void on_read(hook_fargs3_t *a, void *ud) {
         u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
         if (uid_wanted(uid, BW_READ) || uid_wanted(uid, BW_READS)) {
             char path[FD_PATH_LEN];
-            ulong_t reads = 0, bytes_before = 0;
+            ulong_t reads = 0;
             u32_t nsamp = 0, done = 0;
             int last_len = -1;
             int rdlen = (int)sysarg(a, 2);
             fd_note_read(pid, fd, &reads, &nsamp, rdlen, &done, &last_len,
-                         path, sizeof(path), &bytes_before);
+                         path, sizeof(path));
             /* v5.5 修复：未登记路径 fd 的重复短读单独节流。
              * fd_note_read 找不到条目 → reads=0/last_len=-1，原条件
              * last_len(-1) != rdlen 恒真，每次 read 都发事件→洪水熔断。
@@ -847,8 +834,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
                     ulong_t start = 0;
                     if (!done && fd_acc_sample(pid, fd, (const void *)sysarg(a, 1),
-                                      (int)sysarg(a, 2), s + 16, &start, 2048,
-                                      bytes_before)) {
+                                      (int)sysarg(a, 2), s + 16, &start, 2048)) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = (int)sysarg(a, 2);
                         *(ulong_t *)&s[8] = start;
@@ -1464,7 +1450,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.7.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.7.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1490,7 +1476,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.7.2-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.7.1-init", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1503,5 +1489,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v5.7.2 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.7.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
