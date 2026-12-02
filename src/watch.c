@@ -1,4 +1,9 @@
-/* kpm-monitor v5.5.3 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.7.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+ *
+ * v5.7.1 (2026-12-02): 4.4 内核适配——BW_CALLER / KILL_SITE 在 4.4 改走
+ *   _task_pt_reg(current)（sys_* 直参无 pt_regs 槽），4.19 仍走 fargs->arg0；
+ *   sys_kcmp 在 4.4 改挂 hook_syscalln(272)，避开 8B weak stub 的 16B 写穿。
+ * v5.7.0 (2026-11-30): BW_CALLER — OPENAT/GETDENTS 附用户态 pc/lr（仅 /proc/）。
  *
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
@@ -677,10 +682,51 @@ static int path_is_proc(const char *p) {
     while (pre[i]) { if (p[i] != pre[i]) return 0; i++; }
     return 1;
 }
-static void caller_evt(int tag, const char *path, void *f) {
-    if (!regs_mode) return;
-    ulong_t regs = ((hook_fargs8_t *)f)->arg0;
-    if (!regs || regs < 0xffff000000000000UL) return;
+/* v5.7.1 4.4 适配：sys_* 是直参函数，hook 帧里没有 pt_regs 槽，改用 KP 导出的
+ * _task_pt_reg(current) 从内核栈取帧。仅 4.4 分支调用；4.19 仍走 fargs->arg0。
+ * nr = 该 hook 对应的 arm64 syscall 号，用 x8==nr + pc/sp/pstate 校验候选帧，
+ * 兼容 KP pt_regs_offset 未探测时按版本估算的偏差。 */
+struct pt_regs;
+extern struct pt_regs *_task_pt_reg(struct task_struct *task);
+static ulong_t pt_regs_44(int nr) {
+    struct pt_regs *base = _task_pt_reg(current);
+    if (!base) return 0;
+    static const long delta[] = { 0, -0x10, 0x10, -0x20, 0x20, -0x30, 0x30 };
+    ulong_t cand = 0;
+    for (unsigned int i = 0; i < sizeof(delta) / sizeof(delta[0]); i++) {
+        ulong_t b = (ulong_t)base + delta[i];
+        ulong_t pc = *(ulong_t *)(b + 0x100);
+        ulong_t sp = *(ulong_t *)(b + 0xF8);
+        ulong_t ps = *(ulong_t *)(b + 0x108);
+        if (!pc || pc >= 0x800000000000UL) continue;   /* 用户态 pc */
+        if (!sp || sp >= 0x800000000000UL) continue;   /* 用户态 sp */
+        ulong_t mode = ps & 0x1f;
+        if (mode == 0) { if (ps & 0x3ff) continue; }              /* AArch64 EL0t */
+        else if (mode == 0x10) { if (ps & 0x3df) continue; }      /* AArch32 USR（允许 T 位） */
+        else continue;
+        if (nr > 0 && *(ulong_t *)(b + 0x40) == (ulong_t)nr) return b;  /* x8 = syscall nr */
+        if (!cand) cand = b;
+    }
+    return cand;
+}
+/* arm64 通用 syscall 号（仅用于 4.4 pt_regs 帧校验） */
+#define NR_OPENAT 56
+#define NR_GETDENTS64 61
+#define NR_KILL 129
+#define NR_TKILL 130
+#define NR_TGKILL 131
+#define NR_SIGQUEUEINFO 138
+#define NR_TGSIGQUEUEINFO 240
+
+static void caller_evt(int tag, const char *path, void *f, int nr) {
+    ulong_t regs;
+    if (regs_mode) {
+        regs = ((hook_fargs8_t *)f)->arg0;
+        if (!regs || regs < 0xffff000000000000UL) return;
+    } else {
+        regs = pt_regs_44(nr);
+        if (!regs) return;
+    }
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = tag;
@@ -698,7 +744,7 @@ static void on_openat(hook_fargs4_t *a, void *ud) {
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) { dbg_copyfail++; return; }
     b[95] = 0;
     if (path_interesting(b)) evt_put(BW_OPENAT, b, 0);
-    if (path_is_proc(b)) caller_evt(1, b, a);
+    if (path_is_proc(b)) caller_evt(1, b, a, NR_OPENAT);
     /* 路径打包进 local.data2..data7（48B）给 after hook 登记 fd->path */
     {
         char *p = (char *)&a->local.data2;
@@ -981,7 +1027,7 @@ static void on_getdents(hook_fargs3_t *a, void *ud) {
         char gp[64];
         u32_t gpid = getpid_p ? (u32_t)getpid_p() : 0;
         fd_get(gpid, (int)sysarg(a, 0), gp, sizeof(gp));
-        if (path_is_proc(gp)) caller_evt(2, gp, a);
+        if (path_is_proc(gp)) caller_evt(2, gp, a, NR_GETDENTS64);
     }
     a->local.data0 = (ulong_t)sysarg(a, 1);   /* dirent buf，after 用 */
     a->local.data1 = (ulong_t)sysarg(a, 0);   /* fd */
@@ -1229,11 +1275,16 @@ static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
  * 纯读内核 pt_regs 现成寄存器值：零 nofault_read、零用户 buffer、零锁、零账本变化。
  * KILL 类原有 sig_cap=256 硬上限，payload 16B→44B，最大 11KB，零流量增量。 */
 struct kill_site { ulong_t pc, lr, fp, sp; };
-static struct kill_site kill_regs(void *f) {
+static struct kill_site kill_regs(void *f, int nr) {
     struct kill_site k = {0, 0, 0, 0};
-    if (!regs_mode) return k;
-    ulong_t regs = ((hook_fargs8_t *)f)->arg0;
-    if (!regs || regs < 0xffff000000000000UL) return k;
+    ulong_t regs;
+    if (regs_mode) {
+        regs = ((hook_fargs8_t *)f)->arg0;
+        if (!regs || regs < 0xffff000000000000UL) return k;
+    } else {
+        regs = pt_regs_44(nr);
+        if (!regs) return k;
+    }
     k.pc = *(ulong_t *)((char *)regs + 0x100);
     k.lr = *(ulong_t *)((char *)regs + 0xF0);
     k.fp = *(ulong_t *)((char *)regs + 0xE8);
@@ -1255,9 +1306,9 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig, struct kill_sit
     if (++sig_cap_kill > SIG_CAP_KILL) return;
     evt_put(type, d, 44);   /* v5.5.4: pc/lr/fp/sp 四寄存器 (12+32=44B) */
 }
-static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
-static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a)); }
-static void on_tkill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
+static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_KILL)); }
+static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGKILL)); }
+static void on_tkill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_TKILL)); }
 static void on_exit_group(hook_fargs1_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
@@ -1265,11 +1316,11 @@ static void on_exit_group(hook_fargs1_t *a, void *ud) {
     if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
     evt_put(BW_EXIT_GROUP, d, 4);
 }
-static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
-static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a)); }
+static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_SIGQUEUEINFO)); }
+static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
-struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; };
+struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; };
 static struct hook_ent ents[] = {
     {"sys_openat", 4, on_openat, on_openat_after, 0, 0},
     {"sys_read", 3, on_read, on_read_after, 0, 0},
@@ -1298,7 +1349,9 @@ static struct hook_ent ents[] = {
     {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
     {"sys_prctl", 5, on_prctl, 0, 0, 0},
     {"sys_personality", 1, on_personality, 0, 0, 0},
-    {"sys_kcmp", 5, on_kcmp, 0, 0, 0},
+    /* v5.7.1 4.4: sys_kcmp 是 8 字节 weak stub（紧邻 copy_namespaces，间距 0x8），
+     * hook_wrap 的 16B trampoline 会写穿；4.4 改挂 syscall 表项，4.19 仍走 hook_wrap。 */
+    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1397,7 +1450,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.5.3 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.7.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1407,19 +1460,34 @@ void bbw_install(void) {
         ents[i].addr = resolve_sys(ents[i].sym);
         if (!ents[i].addr) { pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue; }
         found++;
-        hook_err_t err = hook_wrap(ents[i].addr, ents[i].nargs,
-                                   ents[i].before, ents[i].after, 0);
+        hook_err_t err;
+        if (!regs_mode && ents[i].fp_nr) {
+            /* 4.4：短 stub 函数改挂 syscall 表项，不 patch 函数体 */
+            err = hook_syscalln(ents[i].fp_nr, ents[i].nargs,
+                                ents[i].before, ents[i].after, 0);
+            if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s (fp nr=%d)", ents[i].sym, ents[i].fp_nr); }
+            else pr_info("[KPMMON] fp hook fail %s nr=%d err=%d", ents[i].sym, ents[i].fp_nr, err);
+            continue;
+        }
+        err = hook_wrap(ents[i].addr, ents[i].nargs,
+                        ents[i].before, ents[i].after, 0);
         if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
         else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.5.3-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.7.1-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
-        if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
+        if (ents[i].active) {
+            if (!regs_mode && ents[i].fp_nr)
+                unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
+            else
+                unhook(ents[i].addr);
+            ents[i].active = 0;
+        }
     }
-    pr_info("[KPMMON] v5.5.3 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.7.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
