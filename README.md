@@ -26,7 +26,7 @@ KernelPatch / APatch 内核态 **App syscall 监视器（只读）**。通过 sy
 
 ## 编译
 
-正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `kpm-monitor.kpm` 作为 artifact 上传；tag 同时发 Release。**Release 含两个交付物**：`kpm-monitor.kpm`（内核模块）+ `kpmmon_show.py`（用户态解码器）——两者是一条证据链的两半，用解码器请从同一 release 下载配套版本，避免事件布局版本错配（64B/128B 靠解码器自动识别，但事件类型定义要对齐）。下载地址：`https://github.com/scllqk/kpm-monitor/releases`（当前 v5.2.0）。
+正式路径 = GitHub Actions（本地不装交叉链）。推 `main` 或 `v*` tag 自动构建，也可 `workflow_dispatch` 手动触发。产物 `kpm-monitor.kpm` 作为 artifact 上传；tag 同时发 Release。**Release 含两个交付物**：`kpm-monitor.kpm`（内核模块）+ `kpmmon_show.py`（用户态解码器）——两者是一条证据链的两半，用解码器请从同一 release 下载配套版本，避免事件布局版本错配（64B/128B 靠解码器自动识别，但事件类型定义要对齐）。下载地址：`https://github.com/scllqk/kpm-monitor/releases`（当前 v5.7.1）。
 
 本地兜底（需自备 aarch64-none-elf 交叉链）：
 
@@ -74,25 +74,30 @@ ring 4096 条。完全相同的高频事件去重压成 `×N`；fd→路径表�
 
 4.4 内核导出 `sys_openat`，4.19+ 导出 `__arm64_sys_openat`，两者互斥。`resolve_sys()` 先查 `sys_*`，miss 再查 `__arm64_sys_*`；init 日志里的 `arm64sys=N` 是本次走回退的符号数。4.19 的 `__arm64_sys_*` 是 pt_regs 单参包装，所有取参统一走 `sysarg()`。`__arch_copy_to_user` / `jiffies` / `init_task` 两台机器都在。
 
-## 双内核验收基线（v4.6.0 实测，2026-11-23）
+## 4.4 内核验收基线（v5.7.1 实测，2026-12-02）
 
-| 项 | 4.19.325-perf-Mystic-Kona（8T, .169） | 4.4.302-LK+（MI6, .132） |
-|---|---|---|
-| 内核 ABI | `__arm64_sys_*`，`regs=1 arm64sys=23` | `sys_*`，`regs=0 arm64sys=0` |
-| hook 汇总 | `found=21 miss=0 installed=21` | `found=20 miss=1 installed=20` |
-| 唯一 miss | 无 | `sys_statx`——4.4 内核没有 statx（4.11 才引入），属预期，不算失败 |
-| 加载错误 | 无 `KP E` / `resolve fail` | 无 `KP E` / `hook fail`（旧日志里的 `bangbang-watch` unload 是改名前的历史） |
-| dump | 445×128B，`magic=1 readhit=15` | 25×128B，`magic=2 readhit=7` |
-| 新事件 | READ / CLOSE / SENDTO / EXIT 等解码正常 | READ / CLOSE / SENDTO / READLINK / READCH 等解码正常 |
-| fd→路径 | 需 fd 在加载后打开 | 实测 `CLOSE fd=143 /storage/emulated/0/Download/km44.bin` |
-| uid 门控 | `uid=999999` 测试只剩退出/信号类 | 同左，路径/READ 全挡掉 |
+| 项 | 4.4.302-LK+（MI6, Android 15 userspace） |
+|---|---|
+| 内核 ABI | `sys_*` 直参，`regs=0 arm64sys=0`；KP 启动 `pt_regs offset: 140` |
+| hook 汇总 | `found=27 miss=1 installed=27`；`sys_kcmp` 走 `hook_syscalln(272)`（fp 表项） |
+| 唯一 miss | `sys_statx`——4.4 内核没有 statx（4.11 才引入），属预期 |
+| 加载错误 | 无 `KP E` / `resolve fail` / `hook fail`；unload `rc=0` |
+| dump | 1457–1736×128B，解码正常；`copyfail=0`，`magic=2 readhit=107` |
+| 内容采样 | PROC_READ 解出 `TracerPid: 0` / `Uid: 2000`；MAPS_SAMPLE / DIRENT / PREAD_SAMPLE 均正常 |
+| BW_CALLER | `openat("/proc/self/status")` 实测 pc/lr 非 0，maps 换算落在 libc r-xp |
+| KILL_SITE | `kill -0` 实测 pc→`libc.so` r-xp(+0xbcd48)、lr→`/system/bin/sh` r-xp(+0x22e88)、fp/sp→`[stack]` |
+| 稳定性 | 连续 read/openat/getdents/kill 探测 45s+，loadavg 平稳，无 Oops/soft lockup/RCU stall |
 
-门控测试完必须恢复：`uid=0` 回到"所有 App"模式，或 `uid=<目标App uid>` 继续定向采集。`copyfail` 在 4.4 上有少量非零（实测 6/7295），只要路径事件能解出即不影响取证。
+> v5.5.7 是未发布的中间构建：4.4 KILL_SITE 已拿到 pc/lr，但 `sys_kcmp` 仍是 8 字节 weak stub（紧邻 `copy_namespaces`，间距 0x8），`hook_wrap` 的 16B trampoline 写穿到 `copy_namespaces+0`，首个 fork/clone 即 oops。v5.5.8 在 release 线修复；v5.7.1 把同一修复回合到 main，并让 BW_CALLER 在 4.4 也可用。
+>
+> 4.19 的 `regs_mode=1` 分支保持原语句（`fargs->arg0` + 原偏移；kcmp 仍 `hook_wrap`），本次未重测，沿用 v5.5.5 基线。
 
 ## 版本
 
-> **v5.6.0–v5.6.3 已废弃并回滚（2026-11-26）**：这四版尝试"needle 过滤式稀疏采样"——想在 KPM 层读出壳读到的字节内容。真机结论：(1) 恒丰逐字节读、单次 ret=1，采样累加凑不满 64B，真实场景 `scans=0`，目标未达成；(2) v5.6.3 把 `strncpy_from_user_nofault` 放进 `bw_lock_a()` 自旋锁内调用，原子上下文触发软锁死，设备卡死重启。根因是"壳读到的字节有何意义"属观测层次天花板——needle 比较在 so/VMP 内部完成、不经 syscall，KPM 看不见；判决证据应走静态逆向，非内核采样。当前版本已回到稳定的 **v5.5.1**（纯只读监视器），仓库/release/设备一致。
+> **v5.6.0–v5.6.3 已废弃并回滚（2026-11-26）**：这四版尝试"needle 过滤式稀疏采样"——想在 KPM 层读出壳读到的字节内容。真机结论：(1) 恒丰逐字节读、单次 ret=1，采样累加凑不满 64B，真实场景 `scans=0`，目标未达成；(2) v5.6.3 把 `strncpy_from_user_nofault` 放进 `bw_lock_a()` 自旋锁内调用，原子上下文触发软锁死，设备卡死重启。根因是"壳读到的字节有何意义"属观测层次天花板——needle 比较在 so/VMP 内部完成、不经 syscall，KPM 看不见；判决证据应走静态逆向，非内核采样。当前版本 **v5.7.1**（纯只读监视器，main 线含 BW_CALLER + 4.4 适配），仓库/release/设备一致。
 
+- 5.7.1（2026-12-02，**4.4 内核适配回合 main**）：① `BW_CALLER` / `KILL_SITE` 在 4.4 改走 KP `_task_pt_reg(current)`（`sys_*` 直参无 pt_regs 槽），`x8==syscall nr` + pc/sp/pstate 校验；4.19 的 `regs_mode=1` 分支保持原语句（`fargs->arg0` + 原偏移）。② 4.4 的 `sys_kcmp` 是 8 字节 weak stub（紧邻 `copy_namespaces`，间距 0x8），`hook_wrap` 的 16B trampoline 会写穿导致首个 fork/clone oops；4.4 改挂 `hook_syscalln(272)`，4.19 仍 `hook_wrap`。③ 4.4 实测 `found=27 miss=1 installed=27`，BW_CALLER pc/lr→libc、KILL pc→libc/lr→sh/fp/sp→stack。
+- 5.7.0（2026-11-30，**BW_CALLER**）：OPENAT/GETDENTS 在 `/proc/` 路径附用户态 pc/lr（payload `tag|pc|lr|path[64]`，只读），用于把路径访问定位到 so/libc 调用点；4.4 由 v5.7.1 补齐 pt_regs 取帧。
 - 5.5.3（2026-11-27，**KILL_SITE pc 取证**）：信号类事件（KILL/TGKILL/TKILL/SIGQUEUE/TGSIGQUEUE）payload 从 12B 扩到 16B，附 `pc@12`——触发 kill 的用户态返回地址（arm64 `pt_regs.pc@0x100`），用于确认 so 内到底哪个 kill gate 是致死点。纯只读取 pt_regs，不动用户 buffer/锁/账本/节流。解码器 KILL 行显示 `pc=0x…`。配合 maps 换算可得 libexec 内偏移，指导 JS 精准打单个 gate（避免盲改 94 个打乱 VMP 派发）。
 
 - 5.5.2（2026-11-26，**修正 ring 的 x 计数缩水**）：v5.5.0 的 sr_throttle 1/256 节流让被压制的短读不进 evt_put，ring 里 BW_READ 事件的 `x<N>（dedup 合并计数）只反映放行数、缩水约 256 倍，无法反映真实扫描强度。修复：dedup 落盘时，对"未登记路径短读"（BW_READ + rdlen∈[1,8] + path 空）用 sr_throttle[] 的真实累计次数替换显示的 n（clamp 到 u16，靠 sr_pid/sr_fd 归属校验防 hash 碰撞串号）。只改落盘显示值，不动 dedup/双账本/节流本身、零额外锁、不放宽节流。精确值仍见 status 的 `sr total/top_n`。
