@@ -1,5 +1,9 @@
-/* kpm-monitor v5.5.3 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.5.7 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v5.5.7 (2026-12-02): 4.4 内核 KILL_SITE 适配——4.4 的 sys_* 是直参函数，
+ *   hook 帧没有 pt_regs 槽，改走 KP 导出的 _task_pt_reg(current) 取帧；
+ *   4.19 的 __arm64_sys_* 仍走 fargs->arg0，行为不变。帧校验用 x8==nr +
+ *   pc/sp/pstate，兼容 KP pt_regs_offset 未探测时的版本估算偏差。
  * v5.2.0 (2026-11-24): 根因修复（30s 烧光预算）— 双账本熔断：
  *   账本A commit 100万(落盘数，8分钟窗口) + 账本B raw 400万硬顶(防纯dedup洪水)，
  *   取先触发者；信号/退出/CLONE_THREAD 入口限流(256/256/512)，"谁杀的"证据保留；
@@ -1199,11 +1203,52 @@ static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
  * 纯读内核 pt_regs 现成寄存器值：零 nofault_read、零用户 buffer、零锁、零账本变化。
  * KILL 类原有 sig_cap=256 硬上限，payload 16B→44B，最大 11KB，零流量增量。 */
 struct kill_site { ulong_t pc, lr, fp, sp; };
-static struct kill_site kill_regs(void *f) {
+
+/* v5.5.7 4.4 适配：sys_* 是直参函数，hook 帧里没有 pt_regs 槽。
+ * 4.4 改用 KP 导出的 _task_pt_reg(current) 从内核栈取本次 syscall 的 pt_regs；
+ * 4.19 的 __arm64_sys_* 仍走 fargs->arg0，原路径完全不动。
+ * nr = 该 hook 对应的 arm64 syscall 号：KP 启动时用 execve 探测 pt_regs_offset，
+ * 未探测到时会按内核版本估算，4.4.302 可能偏 0x20；用 x8==nr + pc/sp/pstate
+ * 三字段校验在候选偏移里挑出正确帧，避免把 x28/x29 当 pc 记成假证据。 */
+struct pt_regs;
+extern struct pt_regs *_task_pt_reg(struct task_struct *task);
+static ulong_t pt_regs_frame(void *f, int nr) {
+    if (regs_mode) {
+        ulong_t regs = ((hook_fargs8_t *)f)->arg0;
+        if (!regs || regs < 0xffff000000000000UL) return 0;
+        return regs;
+    }
+    struct pt_regs *base = _task_pt_reg(current);
+    if (!base) return 0;
+    static const long delta[] = { 0, -0x10, 0x10, -0x20, 0x20, -0x30, 0x30 };
+    ulong_t cand = 0;
+    for (unsigned int i = 0; i < sizeof(delta) / sizeof(delta[0]); i++) {
+        ulong_t b = (ulong_t)base + delta[i];
+        ulong_t pc = *(ulong_t *)(b + 0x100);
+        ulong_t sp = *(ulong_t *)(b + 0xF8);
+        ulong_t ps = *(ulong_t *)(b + 0x108);
+        if (!pc || pc >= 0x800000000000UL) continue;   /* 用户态 pc */
+        if (!sp || sp >= 0x800000000000UL) continue;   /* 用户态 sp */
+        ulong_t mode = ps & 0x1f;
+        if (mode == 0) { if (ps & 0x3ff) continue; }              /* AArch64 EL0t */
+        else if (mode == 0x10) { if (ps & 0x3df) continue; }      /* AArch32 USR（允许 T 位） */
+        else continue;
+        if (nr > 0 && *(ulong_t *)(b + 0x40) == (ulong_t)nr) return b;  /* x8 = syscall nr */
+        if (!cand) cand = b;
+    }
+    return cand;
+}
+/* arm64 通用 syscall 号（用于 4.4 pt_regs 帧校验） */
+#define NR_KILL 129
+#define NR_TKILL 130
+#define NR_TGKILL 131
+#define NR_SIGQUEUEINFO 138
+#define NR_TGSIGQUEUEINFO 240
+
+static struct kill_site kill_regs(void *f, int nr) {
     struct kill_site k = {0, 0, 0, 0};
-    if (!regs_mode) return k;
-    ulong_t regs = ((hook_fargs8_t *)f)->arg0;
-    if (!regs || regs < 0xffff000000000000UL) return k;
+    ulong_t regs = pt_regs_frame(f, nr);
+    if (!regs) return k;
     k.pc = *(ulong_t *)((char *)regs + 0x100);
     k.lr = *(ulong_t *)((char *)regs + 0xF0);
     k.fp = *(ulong_t *)((char *)regs + 0xE8);
@@ -1225,9 +1270,9 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig, struct kill_sit
     if (++sig_cap_kill > SIG_CAP_KILL) return;
     evt_put(type, d, 44);   /* v5.5.4: pc/lr/fp/sp 四寄存器 (12+32=44B) */
 }
-static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
-static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a)); }
-static void on_tkill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
+static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_KILL)); }
+static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGKILL)); }
+static void on_tkill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_TKILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_TKILL)); }
 static void on_exit_group(hook_fargs1_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
@@ -1235,8 +1280,8 @@ static void on_exit_group(hook_fargs1_t *a, void *ud) {
     if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
     evt_put(BW_EXIT_GROUP, d, 4);
 }
-static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a)); }
-static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a)); }
+static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_SIGQUEUEINFO)); }
+static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
 struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; };
@@ -1367,7 +1412,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.5.3 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.5.7 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1384,12 +1429,12 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.5.3-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.5.7-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
     }
-    pr_info("[KPMMON] v5.5.3 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.5.7 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
