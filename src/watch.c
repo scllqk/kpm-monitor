@@ -1,5 +1,8 @@
-/* kpm-monitor v5.5.7 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v5.5.8 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
  *
+ * v5.5.8 (2026-12-02): 4.4 sys_kcmp 是 8 字节 weak stub，hook_wrap 的 16B
+ *   trampoline 会写穿到相邻的 copy_namespaces（间距 0x8），首个 fork 即 oops；
+ *   4.4 改挂 syscall 表项（hook_syscalln/nr=272），不 patch 函数体。
  * v5.5.7 (2026-12-02): 4.4 内核 KILL_SITE 适配——4.4 的 sys_* 是直参函数，
  *   hook 帧没有 pt_regs 槽，改走 KP 导出的 _task_pt_reg(current) 取帧；
  *   4.19 的 __arm64_sys_* 仍走 fargs->arg0，行为不变。帧校验用 x8==nr +
@@ -1204,7 +1207,7 @@ static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
  * KILL 类原有 sig_cap=256 硬上限，payload 16B→44B，最大 11KB，零流量增量。 */
 struct kill_site { ulong_t pc, lr, fp, sp; };
 
-/* v5.5.7 4.4 适配：sys_* 是直参函数，hook 帧里没有 pt_regs 槽。
+/* v5.5.8 4.4 适配：sys_* 是直参函数，hook 帧里没有 pt_regs 槽。
  * 4.4 改用 KP 导出的 _task_pt_reg(current) 从内核栈取本次 syscall 的 pt_regs；
  * 4.19 的 __arm64_sys_* 仍走 fargs->arg0，原路径完全不动。
  * nr = 该 hook 对应的 arm64 syscall 号：KP 启动时用 execve 探测 pt_regs_offset，
@@ -1284,7 +1287,7 @@ static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_S
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
-struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; };
+struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; };
 static struct hook_ent ents[] = {
     {"sys_openat", 4, on_openat, on_openat_after, 0, 0},
     {"sys_read", 3, on_read, on_read_after, 0, 0},
@@ -1313,7 +1316,10 @@ static struct hook_ent ents[] = {
     {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
     {"sys_prctl", 5, on_prctl, 0, 0, 0},
     {"sys_personality", 1, on_personality, 0, 0, 0},
-    {"sys_kcmp", 5, on_kcmp, 0, 0, 0},
+    /* v5.5.8 4.4: sys_kcmp 是 8 字节 weak stub（kallsyms W，紧邻 copy_namespaces，
+     * 间距仅 0x8），hook_wrap 的 16 字节 trampoline 会覆盖 copy_namespaces+0，
+     * 首个 fork/clone 即 oops。4.4 改走 syscall 表项 hook（fp_nr=272），不碰函数体。 */
+    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1412,7 +1418,7 @@ void bbw_install(void) {
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
     ring_clear();
 
-    pr_info("[KPMMON] v5.5.7 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v5.5.8 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
@@ -1422,19 +1428,33 @@ void bbw_install(void) {
         ents[i].addr = resolve_sys(ents[i].sym);
         if (!ents[i].addr) { pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue; }
         found++;
-        hook_err_t err = hook_wrap(ents[i].addr, ents[i].nargs,
-                                   ents[i].before, ents[i].after, 0);
+        hook_err_t err;
+        if (!regs_mode && ents[i].fp_nr) {
+            /* 4.4：短 stub 函数改挂 syscall 表项，不 patch 函数体 */
+            err = hook_syscalln(ents[i].fp_nr, ents[i].nargs,
+                                ents[i].before, ents[i].after, 0);
+            if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s (fp nr=%d)", ents[i].sym, ents[i].fp_nr); }
+            else pr_info("[KPMMON] fp hook fail %s nr=%d err=%d", ents[i].sym, ents[i].fp_nr, err);
+            continue;
+        }
+        err = hook_wrap(ents[i].addr, ents[i].nargs,
+                        ents[i].before, ents[i].after, 0);
         if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
         else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.5.7-init", 0);
+    evt_put(BW_LIFECYCLE, "v5.5.8-init", 0);
 }
 
 void bbw_uninstall(void) {
     for (unsigned int i = 0; i < ENT_N; i++) {
-        if (ents[i].active) { unhook(ents[i].addr); ents[i].active = 0; }
+        if (!ents[i].active) continue;
+        if (!regs_mode && ents[i].fp_nr)
+            unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
+        else
+            unhook(ents[i].addr);
+        ents[i].active = 0;
     }
-    pr_info("[KPMMON] v5.5.7 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v5.5.8 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
 }
