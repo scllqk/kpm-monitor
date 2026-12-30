@@ -899,7 +899,10 @@ def main():
     if collapse:
         events = collapse_cross_cpu(events)
     unit = detect_ts_unit(events)
-    if unit == "jiffies" and meta.get("ts_unit") == "cntvct":
+    if cntfrq is not None and (unit == "cntvct" or
+                               (events and max(e.ts for e in events) >= 100_000_000)):
+        unit = "cntvct"   # 显式 Hz + 周期量级 ts（无 LIFECYCLE 的片段也正确换算）
+    elif unit == "jiffies" and meta.get("ts_unit") == "cntvct":
         unit = "cntvct"  # meta.json（F11 归档）可补全未含 LIFECYCLE 的片段
     clock = Clock(unit, cntfrq=cntfrq, t0=parse_t0(t0)) if (cntfrq is not None or t0 is not None) else None
 

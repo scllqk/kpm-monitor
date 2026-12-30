@@ -46,13 +46,18 @@ def show_result(r, label=None):
         sys.stderr.buffer.write(data)
     return r.returncode
 
-def ctl(kpatch, arg):
-    return f"{shlex.quote(kpatch)} kpm ctl0 kpm-monitor {shlex.quote(str(arg))}"
+def priv(a, cmd):
+    """adb shell 非 root 时（uid 2000），特权命令走 su -c。"""
+    return f"su -c {shlex.quote(cmd)}" if getattr(a, "su", False) else cmd
+
+def ctl(kpatch, arg, su=False):
+    c = f"{shlex.quote(kpatch)} kpm ctl0 kpm-monitor {shlex.quote(str(arg))}"
+    return f"su -c {shlex.quote(c)}" if su else c
 
 def status_text(a):
     """触发一次 ctl0 status 并读取 dmesg 中最新 [KPMMON] 行（仅 --meta 时调用）。"""
-    run_remote(ctl(a.kpatch, "status"), a.serial, a.adb)
-    remote = f"dmesg | grep {shlex.quote('[KPMMON]')} | tail -n 200"
+    run_remote(ctl(a.kpatch, "status", getattr(a, "su", False)), a.serial, a.adb)
+    remote = priv(a, f"dmesg | grep -F {shlex.quote('[KPMMON]')} | tail -n 200")
     r = run_remote(remote, a.serial, a.adb)
     return r.stdout.decode(errors="replace").splitlines() if r.returncode == 0 else []
 
@@ -61,7 +66,7 @@ VER_RE = re.compile(r"\bv(\d+\.\d+\.\d+)\b")
 
 def parse_status_meta(lines):
     version, cntfrq, params = None, None, {}
-    for ln in lines:
+    for ln in reversed(lines):   # 取最近一次加载的版本（dmesg 可能含旧版本行）
         if version is None:
             m = VER_RE.search(ln)
             if m: version = m.group(1)
@@ -117,8 +122,9 @@ def cmd_arm(a):
         args.append(f"mark={a.mark}")
     rc = 0
     for arg in args:
-        r = run_remote(ctl(a.kpatch, arg), a.serial, a.adb)
-        rc = show_result(r, f"$ adb shell {ctl(a.kpatch, arg)}") or rc
+        c = ctl(a.kpatch, arg, getattr(a, "su", False))
+        r = run_remote(c, a.serial, a.adb)
+        rc = show_result(r, f"$ adb shell {c}") or rc
     if a.launch:
         r = run_remote(a.launch, a.serial, a.adb)
         rc = show_result(r, f"$ adb shell {a.launch}") or rc
@@ -126,15 +132,16 @@ def cmd_arm(a):
 
 def cmd_status(a):
     if a.trigger:
-        r = run_remote(ctl(a.kpatch, "status"), a.serial, a.adb)
+        c = ctl(a.kpatch, "status", getattr(a, "su", False))
+        r = run_remote(c, a.serial, a.adb)
         if r.returncode: return show_result(r)
-    remote = f"dmesg | grep {shlex.quote('[KPMMON]')} | tail -n {a.lines}"
+    remote = priv(a, f"dmesg | grep -F {shlex.quote('[KPMMON]')} | tail -n {a.lines}")
     r = run_remote(remote, a.serial, a.adb)
     return show_result(r)
 
 def _snapshot(a, path, label):
     os.makedirs(a.output_dir, exist_ok=True)
-    remote = f"touch {shlex.quote(path)}; cat {shlex.quote(path)}"
+    remote = priv(a, f"touch {shlex.quote(path)}; cat {shlex.quote(path)}")
     written = []
     for i in range(a.repeat):
         r = run_remote(remote, a.serial, a.adb, binary=True)
@@ -161,8 +168,9 @@ def cmd_peek(a):
     return _snapshot(a, a.peek_path, "peek")
 
 def cmd_simple_ctl(a, arg):
-    r = run_remote(ctl(a.kpatch, arg), a.serial, a.adb)
-    return show_result(r, f"$ adb shell {ctl(a.kpatch, arg)}")
+    c = ctl(a.kpatch, arg, getattr(a, "su", False))
+    r = run_remote(c, a.serial, a.adb)
+    return show_result(r, f"$ adb shell {c}")
 
 def cmd_mark(a):
     if not a.tag.strip():
@@ -192,6 +200,7 @@ def build_parser():
     p.add_argument("--adb", default="adb")
     p.add_argument("-s", "--serial", default=None, help="adb -s <serial>（可为 IP:port，不硬编码）")
     p.add_argument("--kpatch", default=DEFAULT_KPATCH, help="设备端 kpatch 路径")
+    p.add_argument("--su", action="store_true", help="adb shell 非 root 时以 su -c 执行特权命令")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pa = sub.add_parser("arm", help="clear + uid=<uid> [+ mark] [+ shell_cmd]")

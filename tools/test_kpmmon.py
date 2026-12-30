@@ -317,7 +317,7 @@ def main():
         cmds = open(log).read()
         check("-s|fakeserial" in cmds and "ctl0 kpm-monitor clear" in cmds
               and f"ctl0 kpm-monitor uid={UID}" in cmds
-              and "dmesg | grep '[KPMMON]'" in cmds
+              and "dmesg | grep -F '[KPMMON]'" in cmds
               and "touch /data/local/tmp/.kpmmondump; cat /data/local/tmp/.kpmmondump" in cmds,
               "arm/status/dump 的 adb shell 命令符合规格")
 
@@ -466,7 +466,7 @@ def main():
               and meta["ctl0_params"].get("stage") == "0x7"
               and meta["ctl0_params"].get("freeze_on_kill") == "1"
               and meta["maps_path"] == M and "libfoo.so" in meta["maps_text"]
-              and "dmesg | grep '[KPMMON]'" in open(log).read(),
+              and "dmesg | grep -F '[KPMMON]'" in open(log).read(),
               "dump --meta 写 kpm 版本/cntfrq/ctl0 参数/可选 maps 到 meta.json")
         rc, out, _ = run(SHOW, V6, "--meta-in", mp, "--jsonl")
         objs = [json.loads(x) for x in out.splitlines()]

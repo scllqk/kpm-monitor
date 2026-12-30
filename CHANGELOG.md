@@ -2,9 +2,20 @@
 
 kpm-monitor 版本历史。当前版本见 README。
 
-> **当前版本 v6.0.0（2026-12-30，分支 `perf-percpu-ring`）**：per-CPU 无锁 ring + drop-new、
-> 动态 CPU 数、cntvct 时间戳、零锁入口过滤、freeze_on_kill/peek、FP 栈与进程树。
-> 128B 线格式与全局单调 seq 保持不变。v5.7.1 为上一稳定版（回退包见备份目录）。
+> **当前版本 v6.0.1（2026-12-30，分支 `perf-percpu-ring`）**：8T / Mystic 4.19.325
+> 真机实测通过，已卸载复原。v5.7.1 为上一稳定版（回退包见备份目录）。
+
+- 6.0.1（2026-12-30，**8T/Mystic 4.19 真机实测修复**）：① R8 把 CALLER/STACK/PATH_RET
+  cap 从 watch.c 迁到 ring.c 的 `uid + 动态过滤之后`，修非目标进程在布防前把 cap 烧空、
+  目标拿不到调用链；② R9 `freeze_on_kill` 只对致命信号（9/6/11/15/5/8）或布防 uid 的
+  exit 冻结，修系统 sig=32 实时信号导致永久冻结；③ `fusedrop` 只计真实丢弃，不再把静默期
+  每次回调都算成 drop；④ 工具 `--su` 适配非 root adb shell（uid 2000）、`--cntfrq` 周期量级判定、
+  `meta.json` 取 dmesg 中最新版本号、`grep -F '[KPMMON]'`。
+  **真机证据**：`ring vzalloc cpus=8 per_cpu=1024 dynamic=1`, `cntfrq=19200000`, 30/31 hook
+  （`sys_openat2` 在该内核 kallsyms 缺失）；`selftest`/`stage=3`/`path=` 白名单/`mark=`/`peek`/
+  `uid 0 drain vs uid 2000 禁 drain`/`freeze_on_kill` 锁住 `FACCESS→PATH_RET→CALLER→STACK→KILL(9)`
+  窗口/8 核满载 6s（8294 drop-new、`fuse_tripped=0`、1026 条 seq 严格递增且 128B 对齐）/
+  卸载释放全部通过，uptime 连续无重启。已知限制：目标 app FP 链常空（用户态省略帧指针）。
 
 - 6.0.0（2026-12-30，**稳定性底座 + 对抗取证功能升级**）：① **架构**（参考 ftrace producer-consumer、
   BPF ringbuf、KernelTrace `ring.c`/`kapi.c`、stackplz 前置过滤、Perfetto 有界批次）：删除全局

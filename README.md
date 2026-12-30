@@ -124,8 +124,9 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 
 ## 版本
 
-当前 **v6.0.0**（2026-12-30）：per-CPU 无锁 ring + drop-new、动态 CPU 数、cntvct 时间戳、
-零锁入口过滤与 stage/freeze/peek、FP 栈回溯、CLONE_RET、mincore/pidfd/openat2、语义报告与指纹 JSON。
+当前 **v6.0.1**（2026-12-30）：在 v6.0.0 基础上按 8T/Mystic 4.19 真机实测修三处
+（cap 只统计目标事件、`freeze_on_kill` 只对致命信号/布防 uid 退出生效、`fusedrop` 仅记真实丢弃），
+工具补 `--su` 适配非 root adb shell、`--cntfrq` 单位判定与 `meta.json` 版本取最新。
 历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
