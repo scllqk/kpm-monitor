@@ -182,7 +182,24 @@ static inline ulong_t sysarg(void *f, int n) {
 }
 
 static void *resolve_sys(const char *name) {
-    void *p = (void *)kallsyms_lookup_name(name);
+    void *p = 0;
+    if (regs_mode) {
+        /* arm64 4.19: sys_call_table[92] 指向 __arm64_sys_arm64_personality
+         * (arch/arm64/kernel/sys.c: #define __arm64_sys_personality
+         *  __arm64_sys_arm64_personality)，而通用 __arm64_sys_personality
+         * 不在 sys_call_table 里，钩它永远不触发。这里优先解析真实入口。 */
+        const char *pn = "sys_personality";
+        int eq = 1;
+        for (int i = 0;; i++) {
+            if (pn[i] != name[i]) { eq = 0; break; }
+            if (!pn[i]) break;
+        }
+        if (eq) {
+            p = (void *)kallsyms_lookup_name("__arm64_sys_arm64_personality");
+            if (p) { compat_arm64++; return p; }
+        }
+    }
+    p = (void *)kallsyms_lookup_name(name);
     if (p) return p;
     const char *base = name;
     if (base[0]=='s' && base[1]=='y' && base[2]=='s' && base[3]=='_') base += 4;
@@ -1511,7 +1528,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.12-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.13-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1577,7 +1594,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.12 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.13 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1608,7 +1625,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.12-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.13-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1628,5 +1645,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.12 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v6.0.13 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }
