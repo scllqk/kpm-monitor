@@ -14,7 +14,7 @@ INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include l
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir)) -I./src/include
 
 TARGET := kpm-monitor.kpm
-SRCS := ./src/main.c ./src/watch.c
+SRCS := ./src/main.c ./src/watch.c ./src/ring.c ./src/filter.c
 OBJS := $(SRCS:.c=.o)
 
 all: $(TARGET)

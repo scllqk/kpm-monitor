@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """kpm-monitor 事件流解码器 (64B v4.4.x / 128B v4.5.x 自动识别)
 用法:
-  python3 kpmmon_show.py events.bin [sig|path|all|trace] [uid] [trace_count]
+  python3 kpmmon_show.py events.bin [sig|path|all|trace|proc|read] [uid] [count] [target]
+  python3 kpmmon_show.py a.bin b.bin ... all --maps maps.txt --jsonl
+  python3 kpmmon_show.py after.bin --summary --maps maps.txt
+  python3 kpmmon_show.py after.bin --summary-diff before.bin --maps maps.txt
+  python3 kpmmon_show.py after.bin --handoff --maps maps.txt
   sig   - 信号/退出类（谁杀的，别加 uid）
   path  - 路径/文件类（App 在扫什么）
   read  - MAPS_SAMPLE/READ_SAMPLE 按(pid,fd)拼成可读串
@@ -14,8 +18,17 @@
           路径或内容子串，如 /proc/self/maps、binder、frida
           seq=1234 精确指定某条事件
   uid   - 可选，按 uid 过滤（trace 模式下同样生效）
+  多输入文件：按 seq 升序合并并按 seq 去重（增量 dump 的重叠段只保留一条）。
+  --maps FILE    - /proc/<pid>/maps 或 tombstone 文件，把 CALLER(40) 与
+                   信号类(9,10,11,13,14) 的 pc/lr 解析成 lib.so+0xoff
+  --jsonl        - 每行输出一个事件 JSON 对象
+  --summary      - 按类型统计、needle FACCESS/OPENAT/PATH_RET HIT-vs-ENOENT、
+                   信号/退出清单与检测项汇总
+  --summary-diff BEFORE - 与 before dump 比较，列出新增/消失的检测项与 KILL 是否消失
+  --handoff      - 从已解析 pc 输出可直接执行的 stackplz / ktrace 断点命令
 """
-import sys, struct
+import sys, struct, json, re, os, posixpath
+from collections import namedtuple, defaultdict, Counter
 
 T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      6:"SOCKET", 7:"CLONE", 8:"PTRACE", 9:"KILL", 10:"TGKILL", 11:"TKILL",
@@ -28,12 +41,32 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18}
+SIG_PC_TYPES = {9,10,11,13,14}
 PATHTYPES = {1,2,3,4,5,22,24}
+CALLER_TYPES = {40}
+PC_TYPES = CALLER_TYPES | SIG_PC_TYPES
+# CALLER(type 40) tag = 原始 syscall 事件类型号（v5.7.2+）
+CALLER_TAGS = {1:"OPENAT", 2:"GETDENTS", 3:"FACCESS",
+               4:"READLINK", 5:"FSTAT", 22:"STATX"}
 # 检测对抗 needle 字典：命中即标注（注入器特征 / 反调试字段 / 目标自定义串）
 NEEDLES = ["TracerPid", "tracerpid", "gum-js-loop", "gmain", "gdbus", "pool-frida",
            "frida:rpc", "frida", "gum", "magisk", "apatch", "zygisk", "xposed",
            "lsposed", "riru", "substrate", "/data/adb", "scllqk", "libdatajar",
            "libSdkH", "inject", "ptrace", "27042", "6982"]
+# 路径类 needle：反调试高频探测路径也计入 needle HIT-vs-ENOENT 统计
+PATH_NEEDLES = NEEDLES + ["/proc/self/maps", "/proc/self/status", "/proc/self/task",
+                          "/proc/thread-self/status", "/proc/self/modules",
+                          "/proc/self/mountinfo", "/proc/self/pagemap", "/proc/net/tcp"]
+def path_hits(p):
+    return tuple(nd for nd in PATH_NEEDLES if nd.lower() in p.lower())
+DETECT_MARKERS = ("<<<NEEDLE", "<== HIT", "<== MISS", "<== ANTI",
+                  "<== TRACEME", "<== FRIDA-PORT", "<== HANDLER", "<== ALTSTACK")
+MODES = {"sig", "path", "all", "trace", "proc", "read"}
+
+Event = namedtuple("Event",
+    "ts uid pid seq typ n comm val raw pc lr fp sp pc_sym lr_sym "
+    "path ret sig code caller_tag orig_type hits",
+    defaults=(b"", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, (), 0))
 
 def decode_value(typ, d):
     if typ in PATHTYPES | {15}:
@@ -60,7 +93,7 @@ def decode_value(typ, d):
         tag = struct.unpack_from("<i", d)[0]
         pc, lr = struct.unpack_from("<QQ", d, 8)
         path = d[24:].split(b"\0")[0].decode(errors="replace")
-        nm = {1: "OPENAT", 2: "GETDENTS"}.get(tag, str(tag))
+        nm = CALLER_TAGS.get(tag, str(tag))
         return f"caller={nm} pc=0x{pc:x} lr=0x{lr:x} path={path}"
     if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|statxmask(4)@12|path(60)@16
         ot = struct.unpack_from("<i", d)[0]
@@ -191,69 +224,381 @@ def decode_value(typ, d):
         return f"domain={dom}({dn}) type={ty}({tn}) proto={proto}"
     return d.rstrip(b"\0").hex()[:80]
 
-def main():
-    if len(sys.argv) < 2:
-        print(__doc__); return
-    mode = sys.argv[2] if len(sys.argv) > 2 else "sig"
-    uidf = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
-    count = int(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else 30
-    target = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else None
-    b = open(sys.argv[1], "rb").read()
+# ---------- 文件读取 / 多文件 seq 合并 ----------
+
+def detect_stride(b):
+    """沿用旧逻辑：用前 3 条 seq 递增判定 128B，否则 64B。"""
     def seq_ok(stride):
         if len(b) < stride * 3:
-            # 少于3条无法用递增 seq 判定：退化为按文件能否整除 stride 判断
-            # （旧逻辑一律判 64B，导致小文件里 type>=32 的新事件解码错位崩溃）
             return len(b) % stride == 0 and len(b) >= stride
         s = [struct.unpack_from("<I", b, k * stride + 16)[0] for k in range(3)]
         return s[1] == s[0] + 1 and s[2] == s[1] + 1
-    esz = 128 if seq_ok(128) else 64
-    if esz == 64:
-        print("提示: 旧版 64B 事件格式，新事件类型解码可能不全")
+    return 128 if seq_ok(128) else 64
 
-    E = []
+def _meta(typ, d):
+    """从 payload 中提取结构化字段，供 summary/jsonl/maps/handoff 使用。"""
+    kw = {}
+    if typ in PATHTYPES | {15}:
+        kw["path"] = d.rstrip(b"\0").decode(errors="replace")
+    elif typ == 17:
+        kw["path"] = d[4:].rstrip(b"\0").decode(errors="replace")
+    elif typ == 23:
+        kw["path"] = d[8:].rstrip(b"\0").decode(errors="replace")
+    elif typ == 27:
+        kw["path"] = d[16:23].rstrip(b"\0").decode(errors="replace")
+        kw["hits"] = tuple(nd for nd in NEEDLES if nd.encode() in d[24:88])
+    elif typ == 36:
+        kw["hits"] = tuple(nd for nd in NEEDLES if nd.encode() in d[24:88])
+    elif typ == 28:
+        name = d[8:48].rstrip(b"\0").decode(errors="replace")
+        kw["hits"] = tuple(nd for nd in NEEDLES if nd.lower() in name.lower())
+    elif typ == 30 and len(d) >= 16:
+        kw["orig_type"] = struct.unpack_from("<i", d)[0]
+        kw["ret"] = struct.unpack_from("<q", d, 4)[0]
+        kw["path"] = d[16:76].rstrip(b"\0").decode(errors="replace")
+    elif typ == 40 and len(d) >= 24:
+        kw["caller_tag"] = struct.unpack_from("<i", d)[0]
+        kw["pc"] = struct.unpack_from("<Q", d, 8)[0]
+        kw["lr"] = struct.unpack_from("<Q", d, 16)[0]
+        kw["path"] = d[24:].split(b"\0")[0].decode(errors="replace")
+    elif typ in SIG_PC_TYPES and len(d) >= 12:
+        kw["sig"] = struct.unpack_from("<I", d, 8)[0]
+        if len(d) >= 20: kw["pc"] = struct.unpack_from("<Q", d, 12)[0]
+        if len(d) >= 28: kw["lr"] = struct.unpack_from("<Q", d, 20)[0]
+        if len(d) >= 36: kw["fp"] = struct.unpack_from("<Q", d, 28)[0]
+        if len(d) >= 44: kw["sp"] = struct.unpack_from("<Q", d, 36)[0]
+    elif typ in (12, 18) and len(d) >= 4:
+        kw["code"] = struct.unpack_from("<i", d)[0]
+    if kw.get("path") and not kw.get("hits"):
+        kw["hits"] = path_hits(kw["path"])
+    return kw
+
+def read_events(path):
+    with open(path, "rb") as f:
+        b = f.read()
+    esz = detect_stride(b)
+    if esz == 64:
+        print("提示: 旧版 64B 事件格式，新事件类型解码可能不全", file=sys.stderr)
+    out = []
     for i in range(len(b) // esz):
         o = i * esz
         ts, uid, pid, seq, typ, n = struct.unpack_from("<QIIIHH", b, o)
-        if uidf is not None and uid != uidf: continue
+        d = b[o+40:o+esz]
         comm = b[o+24:o+40].rstrip(b"\0").decode(errors="replace")
-        val = decode_value(typ, b[o+40:o+esz])
-        E.append((ts, uid, pid, seq, typ, n, comm, val))
+        val = decode_value(typ, d)
+        out.append(Event(ts, uid, pid, seq, typ, n, comm, val, d, **_meta(typ, d)))
+    return out, esz
 
-    def line(e, mark=" "):
-        ts, uid, pid, seq, typ, n, comm, val = e
-        return f"{mark}{seq:6d} u{uid:<6d} p{pid:<6d} {str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}"
+def load_events(paths):
+    """合并多个 dump：按 seq 升序、按 seq 去重（重叠增量段只留一条）。"""
+    by_seq, dupes, strides = {}, 0, []
+    for p in paths:
+        evs, esz = read_events(p)
+        strides.append((p, esz, len(evs)))
+        for e in evs:
+            if e.seq in by_seq:
+                dupes += 1
+            else:
+                by_seq[e.seq] = e
+    return [by_seq[k] for k in sorted(by_seq)], dupes, strides
+
+# ---------- maps / tombstone 解析 ----------
+
+MAPS_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+)\s*-\s*([0-9a-fA-F]+)\s+([-rwxps]+)\s+"
+    r"([0-9a-fA-F]+)\s+\S+\s+\d+\s+(.+?)\s*$")
+BT_RE = re.compile(
+    r"^\s*#\d+\s+pc\s+([0-9a-fA-F]+)\s+(\S+)(?:\s+\(offset\s+0x([0-9a-fA-F]+)\))?")
+
+class AddrMaps:
+    def __init__(self, ranges=None, exact=None):
+        self.ranges = sorted(ranges or [], key=lambda r: r[0])  # (start, end, fileoff, basename)
+        self.exact = exact or {}                                # addr -> (basename, off)
+
+    def resolve(self, addr):
+        if not addr:
+            return ""
+        for start, end, fileoff, name in self.ranges:
+            if start <= addr < end:
+                return f"{name}+0x{(addr - start) + fileoff:x}"
+        hit = self.exact.get(addr)
+        if hit:
+            return f"{hit[0]}+0x{hit[1]:x}"
+        return ""
+
+def load_maps(path):
+    """解析 /proc/<pid>/maps 与 tombstone（含单引号分隔的地址/路径）。"""
+    ranges, exact = [], {}
+    with open(path, "r", errors="replace") as f:
+        for raw in f:
+            # tombstone 里的单引号既可能包路径，也可能包地址字段，统一视作分隔符
+            line = raw.replace("'", " ")
+            m = MAPS_RE.match(line)
+            if m:
+                start, end, _perm, off, name = (int(m.group(1), 16), int(m.group(2), 16),
+                                                 m.group(3), int(m.group(4), 16), m.group(5).strip())
+                if name.startswith("[") or not name:
+                    continue
+                ranges.append((start, end, off, posixpath.basename(name)))
+                continue
+            m = BT_RE.match(line)
+            if m:
+                addr = int(m.group(1), 16)
+                name = posixpath.basename(m.group(2))
+                off = int(m.group(3), 16) if m.group(3) else addr
+                exact[addr] = (name, off)
+    return AddrMaps(ranges, exact)
+
+def _subst_addr(val, label, addr, sym):
+    if sym:
+        return val.replace(f"{label}=0x{addr:x}", f"{label}=0x{addr:x}({sym})", 1)
+    return val
+
+def resolve_events(events, maps):
+    if maps is None:
+        return events
+    out = []
+    for e in events:
+        if e.typ in PC_TYPES and (e.pc or e.lr):
+            ps = maps.resolve(e.pc)
+            ls = maps.resolve(e.lr)
+            val = _subst_addr(_subst_addr(e.val, "pc", e.pc, ps), "lr", e.lr, ls)
+            out.append(e._replace(val=val, pc_sym=ps, lr_sym=ls))
+        else:
+            out.append(e)
+    return out
+
+def line(e, mark=" "):
+    ts, uid, pid, seq, typ, n, comm, val = e[:8]
+    return f"{mark}{seq:6d} u{uid:<6d} p{pid:<6d} {str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}"
+
+# ---------- jsonl / summary / diff / handoff ----------
+
+def event_json(e):
+    o = {"seq": e.seq, "ts": e.ts, "uid": e.uid, "pid": e.pid,
+         "typ": e.typ, "type": T.get(e.typ, f"TYPE{e.typ}"), "n": e.n,
+         "comm": e.comm, "val": e.val}
+    for k in ("pc", "lr", "fp", "sp", "pc_sym", "lr_sym", "path",
+              "ret", "sig", "code", "caller_tag", "orig_type", "hits"):
+        v = getattr(e, k)
+        if v:
+            o[k] = list(v) if isinstance(v, tuple) else v
+    if e.caller_tag:
+        o["caller_tag_name"] = CALLER_TAGS.get(e.caller_tag, str(e.caller_tag))
+    return json.dumps(o, sort_keys=True, ensure_ascii=False)
+
+def needle_summary(events):
+    """FACCESS/OPENAT/PATH_RET 的 needle 命中与 HIT/ENOENT 统计。"""
+    rows, tally = {}, Counter()
+    for typ in (3, 1, 30):
+        sub = [e for e in events if e.typ == typ]
+        nd = [e for e in sub if e.hits]
+        hit = sum(1 for e in nd if (e.typ == 30 and e.ret == 0) or e.typ != 30)
+        miss = sum(1 for e in nd if e.typ == 30 and e.ret == -2)
+        other = len(nd) - hit - miss
+        total_hit = sum(1 for e in sub if e.typ == 30 and e.ret == 0)
+        total_miss = sum(1 for e in sub if e.typ == 30 and e.ret == -2)
+        rows[typ] = (len(sub), len(nd), hit, miss, other, total_hit, total_miss)
+        for e in sub:
+            for n in (e.hits or ()):
+                tally[n] += 1
+    return rows, tally
+
+def detection_items(events):
+    """返回 {语义key: 首次出现的 Event}；忽略 seq/ts/uid/pid 便于前后对比。"""
+    items = {}
+    for e in events:
+        val = e.val
+        marked = any(m in val for m in DETECT_MARKERS)
+        nd = e.hits or ()
+        if e.typ in (1, 3, 30) and nd:
+            marked = True
+        if e.typ in SIGTYPES:
+            marked = True
+        if not marked:
+            continue
+        if e.typ == 30:
+            st = "HIT" if e.ret == 0 else ("ENOENT" if e.ret == -2 else f"ret={e.ret}")
+            key = f"PATH_RET orig={T.get(e.orig_type, str(e.orig_type))} {st} path={e.path}"
+        elif e.typ in (1, 2, 3, 4, 5, 22, 24):
+            key = f"{T.get(e.typ)} path={e.path}" + (f" needle={','.join(nd)}" if nd else "")
+        elif e.typ in SIG_PC_TYPES:
+            key = f"{T.get(e.typ)} sig={e.sig}({SIG.get(e.sig,'?')})"
+            if e.pc_sym: key += f" pc={e.pc_sym}"
+        elif e.typ in (12, 18):
+            key = f"{T.get(e.typ)} code={e.code}"
+        else:
+            key = f"{T.get(e.typ)} " + (f"needle={','.join(nd)}" if nd else val[:90])
+        if key not in items:
+            items[key] = e
+    return items
+
+def _summary_body(events, out):
+    cnt = Counter(e.typ for e in events)
+    out.append(f"--- per-type counts ({len(events)} events, seq {events[0].seq if events else '-'}..{events[-1].seq if events else '-'}) ---")
+    for typ in sorted(cnt):
+        out.append(f"  {T.get(typ, 'TYPE%d' % typ):14s} {cnt[typ]:6d}")
+    rows, tally = needle_summary(events)
+    out.append("--- needle FACCESS/OPENAT/PATH_RET HIT-vs-ENOENT ---")
+    for typ in (3, 1, 30):
+        n, nd, hit, miss, other, th, tm = rows[typ]
+        out.append(f"  {T.get(typ):8s} total={n} needle={nd} needle_HIT={hit} needle_ENOENT={miss}"
+                   f" needle_other={other} all_HIT={th} all_ENOENT={tm}")
+    if tally:
+        out.append("  NEEDLE tally: " + ", ".join(f"{k}={v}" for k, v in sorted(tally.items())))
+    sigex = [e for e in events if e.typ in SIGTYPES]
+    out.append(f"--- signal / exit list ({len(sigex)}) ---")
+    for e in sigex:
+        out.append(f"  seq={e.seq:6d} u{e.uid} p{e.pid} {e.comm:16s} {T.get(e.typ):11s} {e.val}")
+    items = detection_items(events)
+    out.append(f"--- detection items ({len(items)}) ---")
+    for key in sorted(items):
+        e = items[key]
+        out.append(f"  seq={e.seq:6d} p{e.pid} {key}")
+    return items
+
+def format_summary(events, dupes=0, strides=(), label="SUMMARY"):
+    out = [f"=== {label} ({len(strides)} file(s), {dupes} seq dupes) ==="]
+    _summary_body(events, out)
+    return "\n".join(out)
+
+def format_summary_diff(after, before, dupes=0, before_label="before"):
+    bi, ai = detection_items(before), detection_items(after)
+    added, removed = sorted(set(ai) - set(bi)), sorted(set(bi) - set(ai))
+    kb = sum(1 for e in before if e.typ == 9)
+    ka = sum(1 for e in after if e.typ == 9)
+    if kb and not ka:
+        kill_note = "YES"
+    elif not kb:
+        kill_note = "N/A (no KILL in before)"
+    else:
+        kill_note = "NO"
+    out = [f"=== SUMMARY DIFF (before={before_label}, after={len(after)} events, {dupes} seq dupes) ==="]
+    out.append(f"--- added detection items ({len(added)}) ---")
+    for key in added:
+        e = ai[key]
+        out.append(f"  + {key} (seq={e.seq} p{e.pid})")
+    out.append(f"--- removed detection items ({len(removed)}) ---")
+    for key in removed:
+        e = bi[key]
+        out.append(f"  - {key} (seq={e.seq} p{e.pid})")
+    out.append(f"--- KILL status ---")
+    out.append(f"  before KILL={kb} after KILL={ka} KILL disappeared: {kill_note}")
+    return "\n".join(out)
+
+def format_handoff(events):
+    cmds, seen = [], set()
+    for e in events:
+        if e.typ not in PC_TYPES or not e.pc_sym:
+            continue
+        m = re.match(r"^(.+)\+0x([0-9a-fA-F]+)$", e.pc_sym)
+        if not m:
+            continue
+        lib, off = m.group(1), "0x" + m.group(2)
+        pair = [f"stackplz --brk {lib}+{off}",
+                f"ktrace trace {e.pid} {lib} --entry-va {off} --once"]
+        for c in pair:
+            if c not in seen:
+                seen.add(c)
+                cmds.append(c)
+    return "\n".join(cmds)
+
+# ---------- CLI ----------
+
+def parse_args(argv):
+    """兼容旧位置参数，同时允许 --maps/--jsonl/--summary/--summary-diff/--handoff 出现在任意位置。"""
+    maps_path, jsonl, summary = None, False, False
+    before, handoff = [], False
+    pos = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--maps" and i + 1 < len(argv):
+            maps_path = argv[i+1]; i += 2; continue
+        if a.startswith("--maps="):
+            maps_path = a.split("=", 1)[1]; i += 1; continue
+        if a == "--summary-diff" and i + 1 < len(argv):
+            before.append(argv[i+1]); i += 2; continue
+        if a.startswith("--summary-diff="):
+            before.append(a.split("=", 1)[1]); i += 1; continue
+        if a == "--jsonl": jsonl = True; i += 1; continue
+        if a == "--summary": summary = True; i += 1; continue
+        if a == "--handoff": handoff = True; i += 1; continue
+        if a in ("-h", "--help"):
+            print(__doc__); raise SystemExit(0)
+        pos.append(a); i += 1
+    if not pos:
+        print(__doc__); raise SystemExit(0)
+    # 前置的若干个输入文件（.bin 或真实存在的文件），之后才是旧式位置参数
+    files = []
+    if pos[0] not in MODES:
+        files.append(pos[0])
+        rest = pos[1:]
+        while rest and (os.path.isfile(rest[0]) or rest[0].endswith(".bin")):
+            files.append(rest[0]); rest = rest[1:]
+    else:
+        rest = pos
+    mode = rest[0] if rest and rest[0] in MODES else ("all" if len(files) > 1 else "sig")
+    rem = rest[1:] if rest and rest[0] in MODES else rest
+    uidf = int(rem[0]) if len(rem) > 0 and rem[0] else None
+    count = int(rem[1]) if len(rem) > 1 and rem[1] else 30
+    target = rem[2] if len(rem) > 2 and rem[2] else None
+    return files, mode, uidf, count, target, maps_path, jsonl, summary, before, handoff
+
+def main():
+    (files, mode, uidf, count, target,
+     maps_path, jsonl, summary, before, handoff) = parse_args(sys.argv[1:])
+    maps = load_maps(maps_path) if maps_path else None
+    events, dupes, strides = load_events(files)
+    events = resolve_events(events, maps)
+    if uidf is not None:
+        events = [e for e in events if e.uid == uidf]
+
+    if handoff:
+        print(format_handoff(events))
+        return
+    if before:
+        be, _, _ = load_events(before)
+        print(format_summary_diff(events, resolve_events(be, maps), dupes, ",".join(before)))
+        return
+    if summary:
+        print(format_summary(events, dupes, strides))
+        return
+    if jsonl:
+        for e in events:
+            print(event_json(e))
+        return
 
     if mode == "trace":
         if target and target.lower().startswith("seq="):
             want = int(target[4:])
-            crash = [k for k,e in enumerate(E) if e[3] == want]
+            crash = [k for k,e in enumerate(events) if e[3] == want]
         elif target:
             q = target.lower()
-            crash = [k for k,e in enumerate(E)
+            crash = [k for k,e in enumerate(events)
                      if q == T.get(e[4],"").lower()
                      or q in e[7].lower() or q in e[6].lower()]
         else:
-            crash = [k for k,e in enumerate(E) if e[4] in SIGTYPES]
+            crash = [k for k,e in enumerate(events) if e[4] in SIGTYPES]
         if not crash:
-            print(f"没有匹配的目标事件: {target or '退出/信号'}，显示最后 {min(count,len(E))} 条：")
-            for e in E[-count:]: print(line(e))
+            print(f"没有匹配的目标事件: {target or '退出/信号'}，显示最后 {min(count,len(events))} 条：")
+            for e in events[-count:]: print(line(e))
             return
         for k in crash:
-            c = E[k]
+            c = events[k]
             print("=" * 100)
             print("目标节点:", line(c, ">"))
             print(f"--- 前 {min(count,k)} 个节点（* = 同 pid） ---")
-            for e in E[max(0, k-count):k]:
+            for e in events[max(0, k-count):k]:
                 print(line(e, "*" if e[2] == c[2] else " "))
         return
 
     if mode == "proc":
         # 内容级侦察：PROC_READ 按 (pid,fd,path) 拼串 + needle 标注；
         # DIRENT 列线程/目录名；PTRACE_RET 单独列出 TRACEME 反调试。
-        from collections import defaultdict
         streams = defaultdict(list)
         dirents, ptraces = [], []
-        for ts, uid, pid, seq, typ, n, comm, val in E:
+        for ts, uid, pid, seq, typ, n, comm, val in (e[:8] for e in events):
             if typ == 27:
                 try:
                     fd = int(val.split("fd=")[1].split()[0])
@@ -297,13 +642,9 @@ def main():
 
     if mode == "read":
         # 按 (pid,fd) 把采样块按 seq 顺序拼成字节流，再按可打印串切分。
-        # 逐字节 read 的 64B 块里，有效字节是每次 read 写入的那 len 字节顺序排列，
-        # 拼接即还原被扫描的原文（如 /proc/self/maps 行或检测 needle）。
-        from collections import defaultdict
         groups = defaultdict(list)
-        for ts, uid, pid, seq, typ, n, comm, val in E:
+        for ts, uid, pid, seq, typ, n, comm, val in (e[:8] for e in events):
             if typ not in (25, 26): continue
-            # val: "fd=N len=M maps_off/read_seq=S hex=<hex> ascii=..."
             try:
                 fd = int(val.split("fd=")[1].split()[0])
                 hx = val.split("hex=")[1].split()[0]
@@ -313,7 +654,6 @@ def main():
         for (pid, fd), chunks in sorted(groups.items()):
             chunks.sort()
             blob = b"".join(c for _, c in chunks)
-            # 切出可打印 ASCII 串（长度>=4）
             runs, cur = [], bytearray()
             for ch in blob:
                 if 32 <= ch < 127:
@@ -329,7 +669,7 @@ def main():
             print("没有 READ_SAMPLE/MAPS_SAMPLE 事件——确认采样版已加载并复现了扫描")
         return
 
-    for e in E:
+    for e in events:
         if mode == "sig" and e[4] not in SIGTYPES: continue
         if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39): continue
         print(line(e))

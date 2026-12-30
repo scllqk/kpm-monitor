@@ -1,4 +1,18 @@
-/* kpm-monitor v5.7.1 — App syscall 监视器（默认完全静默） syscall 监视器：二进制环形缓冲 + fd->路径追踪 + CTL 目标门控
+/* kpm-monitor v6.0.0 — App syscall 只读监视器（默认完全静默）
+ *
+ * v6.0.0 (2026-12-30): 稳定性架构重构（借 ftrace lockless ring / BPF ringbuf /
+ *   KernelTrace ring.c / stackplz 内核早退过滤）：
+ *   - 全局单锁 + 单 ring -> per-CPU 无锁 reserve/publish ring（src/ring.c），
+ *     dedup 按 CPU 独立，128B 事件格式与 seq 全局单调保持不变；
+ *   - fd_table / rs_table 全局锁 -> 32 条分桶锁，nofault 读用户缓冲移出锁外；
+ *   - ctl0 动态入口过滤（pid=/comm=/path=，src/filter.c），零锁早退；
+ *   - 修 ch_fds 仅按 fd 匹配的跨进程 read 劫持、sr_throttle hash 碰撞串号；
+ *   - 补 openat 失败 PATH_RET（检测命中/未命中）与 CALLER 扩面（独立 cap）。
+ *
+ * 历史版本见 CHANGELOG.md。事件结构（128B 定长，小端）：
+ *   u64 ts | u32 uid | u32 pid | u32 seq | u16 type | u16 n
+ *   char comm[16] | char data[88]
+ */
  *
  * v5.7.1 (2026-12-02): 4.4 内核适配——BW_CALLER / KILL_SITE 在 4.4 改走
  *   _task_pt_reg(current)（sys_* 直参无 pt_regs 槽），4.19 仍走 fargs->arg0；
@@ -67,6 +81,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <syscall.h>
+#include <bw_ring.h>
+#include <bw_filter.h>
 
 typedef unsigned long ulong_t;
 typedef unsigned short u16_t;
@@ -91,7 +107,11 @@ enum {
     BW_PRCTL = 37,         /* v5.4: prctl — PR_SET_DUMPABLE/PR_SET_NAME/PR_SET_SECCOMP（壳改自身状态逃避检测） */
     BW_PERSONALITY = 38,   /* v5.4: personality — ADDR_NO_RANDOMIZE（反 ASLR/反模拟器） */
     BW_KCMP = 39,           /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
-    BW_CALLER = 40          /* v5.7: 路径类 syscall 的用户态调用者 (pc/lr) */
+    BW_CALLER = 40,         /* v5.7: 路径类 syscall 的用户态调用者 (pc/lr) */
+    BW_STACK = 41,          /* v6.0 F1: 有界用户态 FP 栈回溯 */
+    BW_CLONE_RET = 42,      /* v6.0 F2: clone 返回子 pid/tid */
+    BW_MINCORE = 43,        /* v6.0 F5: mincore VMA 间隙探测 */
+    BW_PIDFD_SIGNAL = 44    /* v6.0 F5: pidfd_send_signal 第二条致命信号路径 */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -100,95 +120,35 @@ enum {
 #define BW_NEWHOOK_CAP     256u   /* v5.4: prctl/personality/kcmp 三类新事件共用 cap（防洪水） */
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
-
-/* ---------- 事件与环形缓冲 ---------- */
 #define EVT_SZ   128
-#define EVT_N    4096
 #define PAYLOAD  88
 
-struct bw_evt {
-    ulong_t ts;
-    u32_t uid;
-    u32_t pid;
-    u32_t seq;
-    u16_t type;
-    u16_t n;
-    char comm[16];
-    char data[PAYLOAD];
-};
-
-static struct bw_evt ring[EVT_N];
-static volatile ulong_t ring_head = 0;
-static volatile ulong_t ring_tail = 0;
-static ulong_t ring_drops = 0;
-static u32_t evt_seq = 0;
-
-/* 目标 uid（CTL0 uid=NNNN 下发；0 = 沿用原 uid>10000 门槛） */
-/* v4.9.5 默认完全静默：未设 uid 时一个事件都不记，设 uid 后才捕获该 app。
- * 用 uid=0 显式恢复旧「所有 app」模式；用 uid=NNNN 只监控目标 app。 */
-static u32_t target_uid = 0xFFFFFFFFu;   /* UID_SILENT 哨兵 */
-#define UID_SILENT 0xFFFFFFFFu
-
-/* ---------- v5.2.0 双账本熔断（无时钟依赖，跨内核稳） ----------
- * 窗口长度与防卡死用两个独立账本，任一超限即熔断：
- *   账本A commit（落盘数）：只在实际写 ring 时 ++。预算 100 万 →
- *     实测落盘 ~2000/s → 约 8 分钟窗口，正常重复读取(dedup 命中)不烧预算。
- *   账本B raw（原始准入）：bw_lock 内、dedup 循环前 ++，dedup 命中也算一次。
- *     硬顶 400 万 → 防「纯 dedup 洪水」（commit 不涨但一直拿锁+hash，
- *     规则23 反例）：10万/s 洪水约 40s、30万/s 约 13s 熔断刹车。
- * 触发动作：target_uid=UID_SILENT、ring 不清空、零锁零 hash 跳过；uid= 可复活。 */
-#define ARM_MAX_COMMIT 1000000u            /* 账本A 落盘预算：100 万条（u 匹配 %u） */
-#define ARM_MAX_RAW    4000000u            /* 账本B 原始准入硬顶：400 万（u） */
-static volatile u32_t fuse_commit = 0;     /* 落盘计数（写 ring 时 ++） */
-static volatile u32_t fuse_events = 0;     /* 原始准入计数（dedup 命中也算） */
-static volatile int fuse_tripped = 0;      /* 熔断标志 */
-static volatile ulong_t fuse_drop = 0;     /* 熔断后累积丢弃数（诊断） */
-
-/* 信号/退出类入口限流计数（这类事件绕过 uid 门控，是全 uid 洪水大头）。
- * 限流只丢「超额的重复脉冲」，前若干条完整保留——"谁杀了目标"证据不丢。 */
-static volatile u32_t sig_cap_kill = 0, sig_cap_exit = 0, clone_cap_thread = 0;
-#define SIG_CAP_KILL   256u    /* KILL/TGKILL/TKILL/SIGQUEUE/TGSIGQUEUE 合计上限 */
-#define SIG_CAP_EXIT   256u    /* EXIT_GROUP/EXIT 合计上限 */
-#define CLONE_CAP_THR  512u    /* CLONE_THREAD 上限 */
-
-static inline void fuse_trip(const char *why) {
-    fuse_tripped = 1;
-    target_uid = UID_SILENT;              /* 自动回静默 */
-    pr_info("[KPMMON] FUSE TRIP %s raw=%u/%u commit=%u/%u -> silent (re-arm: uid=N)",
-            why, fuse_events, ARM_MAX_RAW, fuse_commit, ARM_MAX_COMMIT);
+/* 32 striped locks for fd_table and rs_table: replaces one global spinlock.
+ * Different (pid,fd) buckets on different CPUs no longer contend on one cache line. */
+#define BW_STRIPES 32
+static volatile int fd_locks[BW_STRIPES];
+static volatile int rs_locks[BW_STRIPES];
+static inline void fd_lock_a(unsigned int h) {
+    volatile int *l = &fd_locks[h & (BW_STRIPES - 1)];
+    while (__atomic_test_and_set(l, __ATOMIC_ACQUIRE))
+        while (*l) { asm volatile("yield" ::: "memory"); }
 }
-
-static inline int fuse_ok(void) {
-    if (target_uid == UID_SILENT) return 0;   /* 默认静默 */
-    if (fuse_tripped) return 0;               /* 已熔断：零锁跳过 */
-    if (fuse_commit >= ARM_MAX_COMMIT) { fuse_trip("commit"); return 0; }
-    if (fuse_events >= ARM_MAX_RAW)    { fuse_trip("raw");    return 0; }
-    return 1;
+static inline void fd_lock_r(unsigned int h) {
+    __atomic_clear(&fd_locks[h & (BW_STRIPES - 1)], __ATOMIC_RELEASE);
 }
-
-/* 重置两个账本（clear / uid= / off / init 调用） */
-static inline void fuse_reset(void) {
-    fuse_commit = 0; fuse_events = 0; fuse_tripped = 0; fuse_drop = 0;
-    sig_cap_kill = 0; sig_cap_exit = 0; clone_cap_thread = 0;  /* v5.2: 入口限流计数一并重置 */
+static inline void rs_lock_a(unsigned int h) {
+    volatile int *l = &rs_locks[h & (BW_STRIPES - 1)];
+    while (__atomic_test_and_set(l, __ATOMIC_ACQUIRE))
+        while (*l) { asm volatile("yield" ::: "memory"); }
 }
-
-static volatile int bw_lock = 0;
-static inline void bw_lock_a(void) {
-    while (__atomic_test_and_set(&bw_lock, __ATOMIC_ACQUIRE))
-        while (bw_lock) { asm volatile("yield" ::: "memory"); }
+static inline void rs_lock_r(unsigned int h) {
+    __atomic_clear(&rs_locks[h & (BW_STRIPES - 1)], __ATOMIC_RELEASE);
 }
-static inline void bw_lock_r(void) { __atomic_clear(&bw_lock, __ATOMIC_RELEASE); }
 
 static int bbw_strlen(const char *s) {
     int n = 0;
     while (s[n] && n < 4096) n++;
     return n;
-}
-static void bbw_copy_evt(struct bw_evt *dst, const struct bw_evt *src) {
-    ulong_t *d = (ulong_t *)dst;
-    const ulong_t *s = (const ulong_t *)src;
-    for (unsigned int i = 0; i < sizeof(struct bw_evt) / sizeof(ulong_t); i++)
-        d[i] = s[i];
 }
 
 /* ---------- 内核符号与 ABI ---------- */
@@ -197,7 +157,6 @@ static long (*getpid_p)(void) = 0;
 static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
 static long (*nofault_read_p)(void *, const void *, unsigned long) = 0;
-static ulong_t *jiffies_p = 0;
 static int comm_off = -1;
 static int compat_arm64 = 0;
 static int regs_mode = 0;
@@ -239,16 +198,7 @@ static void derive_comm_off(void) {
     }
 }
 
-static void fill_comm(struct bw_evt *e) {
-    for (int i = 0; i < 16; i++) e->comm[i] = 0;
-    if (comm_off < 0) { e->comm[0] = '?'; return; }
-    const char *c = (const char *)current + comm_off;
-    for (int i = 0; i < 15; i++) {
-        char ch = c[i];
-        if (!ch) break;
-        e->comm[i] = ch;
-    }
-}
+/* bw_hook_fill_comm 定义在下方回调区（v6.0 回调集中处） */
 
 /* 4.19 上 KP 的 compat_strncpy_from_user 不可靠，优先内核 strncpy_from_user，
  * 再退 nofault 逐字节读，最后才用 KP helper */
@@ -273,7 +223,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 }
 
 /* ---------- fd -> 路径表（pid+fd 哈希） ---------- */
-#define FD_TABLE_N 1024
+#define FD_TABLE_N 4096   /* v6.0 F3: 从 1024 扩容，配合 32 条分桶锁 */
 #define FD_PATH_LEN 64
 struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
                  u32_t done, wanted; int last_len;   /* v4.9.x 降载：熔断 + 关心标记 + 长度缓存 */
@@ -313,32 +263,36 @@ static inline int fd_skip_read(u32_t pid, int fd) {
 static int proc_sample_wanted(const char *p);   /* v4.9.3 前向声明 */
 static void fd_put(u32_t pid, int fd, const char *path) {
     if (!path || fd < 0) return;
-    bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
+    fd_lock_a(h);
+    struct fd_path *victim = 0;
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == 0 || (e->pid == pid && e->fd == fd)) {
-            e->pid = pid; e->fd = fd;
-            e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
-            __atomic_store_n(&e->done, 0, __ATOMIC_RELEASE);
-            /* v4.9.3: 只有值得采样的路径(read热路径才处理)，其余 fd 一律跳过
-             * v5.2 注: 这里保持窄表(proc_sample_wanted)，不用 path_interesting 宽表——
-             * 后者含 /proc /sys /data/data 等前缀，会把大批无关 fd 翻成 wanted=1
-             * 走慢路径反而制造锁洪水。cat/grep 证据靠 EXECVE/OPENAT/PATH_RET 保留。 */
-            __atomic_store_n(&e->wanted, (u32_t)proc_sample_wanted(path), __ATOMIC_RELEASE);
-            int k = 0;
-            while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
-            e->path[k] = 0;
-            bw_lock_r(); return;
+            victim = e; break;
         }
+        if (!victim || e->reads < victim->reads) victim = e;
     }
-    bw_lock_r();
+    if (victim) {
+        if (victim->pid && !(victim->pid == pid && victim->fd == fd)) dbg_fd_evict++;
+        struct fd_path *e = victim;
+        e->pid = pid; e->fd = fd;
+        e->reads = 0; e->nsamp = 0; e->acc_n = 0; e->last_len = -1;
+        __atomic_store_n(&e->done, 0, __ATOMIC_RELEASE);
+        /* 窄表 proc_sample_wanted：不用 path_interesting 宽表，避免无关 fd
+         * 翻成 wanted=1 走采样慢路径制造锁洪水。 */
+        __atomic_store_n(&e->wanted, (u32_t)proc_sample_wanted(path), __ATOMIC_RELEASE);
+        int k = 0;
+        while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
+        e->path[k] = 0;
+    }
+    fd_lock_r(h);
 }
 static void fd_get(u32_t pid, int fd, char *out, int outlen) {
     out[0] = 0;
     if (outlen < 1) return;
-    bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
+    fd_lock_a(h);
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == pid && e->fd == fd) {
@@ -348,16 +302,16 @@ static void fd_get(u32_t pid, int fd, char *out, int outlen) {
             break;
         }
     }
-    bw_lock_r();
+    fd_lock_r(h);
 }
-/* 一次读取事件里同时取路径、递增读计数并决定是否采样（单锁，热路径省一次加锁） */
+/* 一次读取事件里同时取路径、递增读计数并决定是否采样（单桶锁） */
 static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
                          int len, u32_t *done, int *last_len,
                          char *out, int outlen) {
     *reads = 0; *nsamp = 0; *done = 0; *last_len = -1;
     if (out && outlen > 0) out[0] = 0;
-    bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
+    fd_lock_a(h);
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid != pid || e->fd != fd) continue;
@@ -374,24 +328,28 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
         }
         break;
     }
-    bw_lock_r();
+    fd_lock_r(h);
 }
-/* /proc/self/maps 连续采样：把每次 read 的字节累加成 64B 块再发一条事件。
- * 上限 2048 条 = 128KB 连续 maps 原文；nofault 读取，不受 NUL 影响。 *
- * 注意：上限必须覆盖整个扫描周期，否则早期样本会被后续事件从 ring 挤出。 */
+/* maps 连续 64B 块采样：nofault 读用户缓冲在桶锁【外】完成，锁内只推进偏移。
+ * 上限 2048 条 = 128KB 连续 maps 原文。 */
 static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
                          char *out64, ulong_t *start, u32_t cap) {
     int ready = 0;
     if (!ubuf || len <= 0 || !nofault_read_p) return 0;
-    bw_lock_a();
+    char tmp[64];
+    int avail = len < 64 ? len : 64;
+    if (nofault_read_p(tmp, ubuf, avail) != 0) return 0;
     unsigned int h = fd_hash(pid, fd);
+    fd_lock_a(h);
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid != pid || e->fd != fd) continue;
         int space = 64 - (int)e->acc_n;
-        int take = len < space ? len : space;
-        if (take > 0 && nofault_read_p(e->acc + e->acc_n, ubuf, take) == 0)
+        int take = avail < space ? avail : space;
+        if (take > 0) {
+            for (int k = 0; k < take; k++) e->acc[e->acc_n + k] = tmp[k];
             e->acc_n += (u32_t)take;
+        }
         if (e->acc_n == 64 && e->nsamp < cap) {
             for (int k = 0; k < 64; k++) out64[k] = e->acc[k];
             *start = e->reads - 63;
@@ -402,33 +360,29 @@ static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
         }
         break;
     }
-    bw_lock_r();
+    fd_lock_r(h);
     return ready;
 }
 static void fd_del(u32_t pid, int fd) {
-    bw_lock_a();
     unsigned int h = fd_hash(pid, fd);
+    fd_lock_a(h);
     for (int i = 0; i < 8; i++) {
         struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
         if (e->pid == pid && e->fd == fd) { e->pid = 0; e->fd = 0; break; }
     }
-    bw_lock_r();
+    fd_lock_r(h);
 }
 static void fd_table_clear(void) {
-    bw_lock_a();
     for (int i = 0; i < FD_TABLE_N; i++) {
+        unsigned int h = (unsigned int)i & (BW_STRIPES - 1);
+        fd_lock_a(h);
         fd_table[i].pid = 0; fd_table[i].fd = 0;
         fd_table[i].reads = 0; fd_table[i].nsamp = 0; fd_table[i].acc_n = 0;
+        fd_lock_r(h);
     }
-    bw_lock_r();
 }
 
-/* ---------- v4.8.2 独立短读采样表 ----------
- * 与 fd->路径表解耦：fd_table 在大量 openat 后（实测 fdreg=11215 > 容量 1024）
- * 8 槽线性探测全满，未登记的私有 fd（如 zgcbank fd=130）无法建条目 ->
- * 采样永远不发。本表只按 (pid,fd) 累加字节，不依赖路径登记。
- * before hook 读 buf：逐字节 read 复用同一用户缓冲时，第 N 次读到的正是
- * 第 N-1 次写入的字节，64 次累加成连续 64B（MAPS_SAMPLE 已验证此机理）。 */
+/* ---------- v4.8.2 独立短读采样表 ---------- */
 #define RS_TABLE_N 512
 struct rs_acc { u32_t pid; int fd; u32_t reads, nsamp, acc_n; char acc[64]; };
 static struct rs_acc rs_table[RS_TABLE_N];
@@ -436,35 +390,41 @@ static unsigned int rs_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (RS_TABLE_N - 1);
 }
 static void rs_table_clear(void) {
-    bw_lock_a();
     for (int i = 0; i < RS_TABLE_N; i++) {
+        unsigned int h = (unsigned int)i & (BW_STRIPES - 1);
+        rs_lock_a(h);
         rs_table[i].pid = 0; rs_table[i].fd = 0;
         rs_table[i].reads = 0; rs_table[i].nsamp = 0; rs_table[i].acc_n = 0;
+        rs_lock_r(h);
     }
-    bw_lock_r();
 }
 static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
                      char *out64, ulong_t *start, u32_t cap) {
     int ready = 0;
     if (!ubuf || len <= 0 || !nofault_read_p) return 0;
-    bw_lock_a();
+    char tmp[64];
+    int avail = len < 64 ? len : 64;
+    if (nofault_read_p(tmp, ubuf, avail) != 0) return 0;
     unsigned int h = rs_hash(pid, fd);
+    rs_lock_a(h);
     struct rs_acc *slot = 0;
     for (int i = 0; i < 8; i++) {
         struct rs_acc *e = &rs_table[(h + i) & (RS_TABLE_N - 1)];
         if (e->pid == pid && e->fd == fd) { slot = e; break; }
-        if (!slot && e->pid == 0) slot = e;   /* 记住首个空位 */
+        if (!slot && e->pid == 0) slot = e;
     }
-    if (!slot) { bw_lock_r(); return 0; }     /* 表满，静默丢弃 */
+    if (!slot) { rs_lock_r(h); return 0; }
     if (slot->pid == 0) {
         slot->pid = pid; slot->fd = fd;
         slot->reads = 0; slot->nsamp = 0; slot->acc_n = 0;
     }
     slot->reads++;
     int space = 64 - (int)slot->acc_n;
-    int take = len < space ? len : space;
-    if (take > 0 && nofault_read_p(slot->acc + slot->acc_n, ubuf, take) == 0)
+    int take = avail < space ? avail : space;
+    if (take > 0) {
+        for (int k = 0; k < take; k++) slot->acc[slot->acc_n + k] = tmp[k];
         slot->acc_n += (u32_t)take;
+    }
     if (slot->acc_n == 64 && slot->nsamp < cap) {
         for (int k = 0; k < 64; k++) out64[k] = slot->acc[k];
         *start = slot->reads - 63;
@@ -472,41 +432,70 @@ static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
         slot->acc_n = 0;
         ready = 1;
     }
-    bw_lock_r();
+    rs_lock_r(h);
     return ready;
 }
 
-/* ---------- 去重 ---------- */
-#define DEDUP_SLOTS 64
-static struct { u16_t type; u32_t hash; u32_t slot; u32_t seq; } dedup[DEDUP_SLOTS];
-static int dedup_next = 0;
+/* ---------- 回调（供 ring.c / filter.c 使用）与诊断计数 ---------- */
 static ulong_t dbg_openat = 0, dbg_copyfail = 0, dbg_magic = 0;
 static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
-static ulong_t dbg_pread_sample = 0;   /* v5.1: pread 采样计数（独立 cap，clear 复位） */
-static ulong_t dbg_pread_param = 0;    /* v5.1: pread 参数事件计数（独立 cap，clear 复位） */
-static ulong_t dbg_newhook_cap = 0;      /* v5.4: prctl/personality/kcmp 事件计数（独立 cap，clear 复位） */
+static ulong_t dbg_pread_sample = 0;
+static ulong_t dbg_pread_param = 0;
+static ulong_t dbg_newhook_cap = 0;
+static ulong_t dbg_caller_cap = 0, dbg_pathret_cap = 0, dbg_fd_evict = 0;
+#define BW_CALLER_CAP   512u     /* CALLER 扩面后独立 cap */
+#define BW_PATHRET_CAP  2048u    /* openat 失败 PATH_RET 独立 cap */
 
-static void dedup_invalidate_slot(u32_t slot) {
-    for (int i = 0; i < DEDUP_SLOTS; i++)
-        if (dedup[i].hash && dedup[i].slot == slot) dedup[i].hash = 0;
+long bw_hook_getuid(void) { return getuid_p ? getuid_p() : 0; }
+long bw_hook_getpid(void) { return getpid_p ? getpid_p() : 0; }
+bw_ulong_t bw_hook_now(void) {
+    bw_ulong_t cnt;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+    return cnt;
 }
-static u32_t hash_data(const char *d, int len, int nul_term) {
-    u32_t h = 2166136261u;
-    for (int i = 0; i < len; i++) {
-        char ch = d[i];
-        if (nul_term && !ch) break;
-        h ^= (u8_t)ch; h *= 16777619u;
+bw_u32_t bw_hook_cntfrq(void) {
+    bw_ulong_t frq;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+    return (bw_u32_t)frq;
+}
+long bw_hook_copy_to_user(void *dst, const void *src, bw_ulong_t len) {
+    return copy_to_user_p ? (long)copy_to_user_p(dst, src, len) : -1;
+}
+void bw_hook_fd_path(u32_t pid, int fd, char *out, int outlen) { fd_get(pid, fd, out, outlen); }
+
+/* stage_of(): 按 hook 组给事件分级，ctl0 stage=N 可零解钩降级 */
+static bw_u16_t stage_of(u16_t type) {
+    if (type >= 32 && type <= 34) return BW_STAGE_EXTRA;       /* SIGACTION/SIGALTSTACK/SCHEDAFF */
+    if (type == 37 || type == 38 || type == 39) return BW_STAGE_EXTRA; /* PRCTL/PERSON/KCMP */
+    if (type == 6 || type == 7 || type == 8 || type == 19 || type == 20 ||
+        type == 21 || type == 17 || type == 31 || type == 42 || type == 29 || type == 16)
+        return BW_STAGE_PROC;                                  /* 网络/进程/PTRACE/GETDENTS/CLOSE */
+    return BW_STAGE_CORE;                                      /* 路径/信号/退出/CALLER/采样 */
+}
+static inline void emit(u16_t type, const char *data, int len) {
+    bw_evt_put(type, data, len, stage_of(type));
+}
+
+void bw_hook_comm(char *out, int len) {
+    for (int i = 0; i < len; i++) out[i] = 0;
+    if (comm_off < 0) { if (len > 0) out[0] = '?'; return; }
+    const char *c = (const char *)current + comm_off;
+    for (int i = 0; i < len - 1; i++) {
+        char ch = c[i];
+        if (!ch) break;
+        out[i] = ch;
     }
-    return h ? h : 1;
 }
+void bw_hook_fill_comm(struct bw_evt *e) { bw_hook_comm(e->comm, 16); }
 
-/* uid 门控：target_uid=0 时沿用旧规则（路径类 uid>10000，信号类全记）；
- * 设了 target 时只记目标 uid + 信号/退出类（保留"谁杀的"证据） */
-static int uid_wanted(u32_t uid, u16_t type) {
+/* uid 门控：target_uid=0 沿用旧规则（路径类 uid>10000，信号类全记）；
+ * target_uid=NNNN 只记目标 uid + 信号/退出类（保留"谁杀的"证据） */
+int bw_hook_uid_wanted(u32_t uid, u16_t type) {
     int sig_or_exit = (type >= BW_SIG_FIRST && type <= BW_SIG_LAST) ||
                       type == BW_EXIT_GROUP || type == BW_EXIT || type == BW_LIFECYCLE;
-    if (target_uid == UID_SILENT) return 0;   /* 默认完全静默：一个事件都不记，直到设 uid */
-    if (target_uid) return (uid == target_uid) || sig_or_exit;
+    u32_t tu = bw_filter_uid();
+    if (tu == BW_UID_SILENT) return 0;
+    if (tu) return (uid == tu) || sig_or_exit;
     switch (type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
     case BW_SOCKET: case BW_CONNECT: case BW_SENDTO: case BW_GETDENTS:
@@ -518,84 +507,50 @@ static int uid_wanted(u32_t uid, u16_t type) {
     }
 }
 
-static void evt_put(u16_t type, const char *data, int len) {
-    if (!fuse_ok()) { fuse_drop++; return; }   /* v5.0: 熔断/静默 零锁跳过 */
-    u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
-    if (!uid_wanted(uid, type)) return;
-    u32_t h = (len == 0) ? hash_data(data, PAYLOAD, 1) : hash_data(data, len, 0);
-
-    bw_lock_a();
-    fuse_events++;       /* v5.2 账本B: 原始准入（dedup命中也算，防纯dedup洪水） */
-    for (int i = 0; i < DEDUP_SLOTS; i++) {
-        if (!dedup[i].hash || dedup[i].type != type || dedup[i].hash != h) continue;
-        u32_t slot = dedup[i].slot;
-        if (ring[slot].seq != dedup[i].seq || ring[slot].type != type) {
-            dedup[i].hash = 0; continue;
-        }
-        u16_t n = ++ring[slot].n;
-        if ((n & 127) == 0) {
-            u32_t hslot = ring_head % EVT_N;
-            dedup_invalidate_slot(hslot);
-            struct bw_evt *e = &ring[hslot];
-            bbw_copy_evt(e, &ring[slot]);
-            e->seq = ++evt_seq;
-            /* v5.5.3: 被 sr_throttle 节流的未登记短读，x 显示真实短读次数而非放行数。
-             * 判据：BW_READ + payload 长度 PAYLOAD + rdlen∈[1,8] + path 空(d[8]==0)。
-             * 只改落盘显示的 n，不碰 dedup/账本/节流本身，热路径零额外锁。 */
-            u16_t disp = n;
-            if (type == BW_READ && len == PAYLOAD && data && (u8_t)data[8] == 0) {
-                int rdl;
-                for (int z = 0; z < 4; z++) ((char *)&rdl)[z] = data[4 + z];
-                if (rdl >= 1 && rdl <= 8) {
-                    int rfd;
-                    for (int z = 0; z < 4; z++) ((char *)&rfd)[z] = data[z];
-                    u32_t rpid = getpid_p ? (u32_t)getpid_p() : 0;
-                    unsigned int rh = fd_hash(rpid, rfd);
-                    if (__atomic_load_n(&sr_pid[rh], __ATOMIC_RELAXED) == rpid &&
-                        __atomic_load_n(&sr_fd[rh], __ATOMIC_RELAXED) == rfd) {
-                        u32_t real = __atomic_load_n(&sr_throttle[rh], __ATOMIC_RELAXED);
-                        disp = real > 0xffffu ? 0xffffu : (u16_t)real;
-                    }
-                }
+/* sr_throttle 4 路探测 + CAS 归属认领（修 v5.7.1 单槽 hash 碰撞串号） */
+#define SR_PROBE 4
+static int sr_slot(u32_t pid, int fd, int *created) {
+    unsigned int h = fd_hash(pid, fd);
+    for (int i = 0; i < SR_PROBE; i++) {
+        unsigned int s = (h + i) & (FD_TABLE_N - 1);
+        u32_t p = __atomic_load_n(&sr_pid[s], __ATOMIC_ACQUIRE);
+        if (p == pid && __atomic_load_n(&sr_fd[s], __ATOMIC_RELAXED) == fd) return (int)s;
+        if (p == 0) {
+            u32_t exp = 0;
+            if (__atomic_compare_exchange_n(&sr_pid[s], &exp, pid,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&sr_fd[s], fd, __ATOMIC_RELAXED);
+                __atomic_store_n(&sr_throttle[s], 0, __ATOMIC_RELAXED);
+                if (created) *created = 1;
+                return (int)s;
             }
-            e->n = disp;
-            fuse_commit++;       /* v5.2 账本A: 真正落盘才计 */
-            ring_head++;
-            if (ring_head - ring_tail > EVT_N) {
-                ring_tail = ring_head - EVT_N; ring_drops++;
+            i--;   /* CAS 失败：重检本槽 */
+        }
+    }
+    return -1;
+}
+static void sr_throttle_clear(void) {
+    for (int i = 0; i < FD_TABLE_N; i++) {
+        __atomic_store_n(&sr_throttle[i], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&sr_pid[i], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&sr_fd[i], 0, __ATOMIC_RELAXED);
+    }
+}
+/* 被 sr_throttle 节流的未登记短读，x 显示真实次数而非放行数（v5.5.3 语义） */
+u16_t bw_hook_disp_n(u16_t type, const char *data, int len, u16_t n, u32_t pid) {
+    if (type == BW_READ && len == PAYLOAD && data && (u8_t)data[8] == 0) {
+        int rdl, rfd;
+        for (int z = 0; z < 4; z++) ((char *)&rdl)[z] = data[4 + z];
+        if (rdl >= 1 && rdl <= 8) {
+            for (int z = 0; z < 4; z++) ((char *)&rfd)[z] = data[z];
+            int s = sr_slot(pid, rfd, 0);
+            if (s >= 0) {
+                u32_t real = __atomic_load_n(&sr_throttle[s], __ATOMIC_RELAXED);
+                return real > 0xffffu ? 0xffffu : (u16_t)real;
             }
         }
-        bw_lock_r(); return;
     }
-
-    u32_t slot = ring_head % EVT_N;
-    dedup_invalidate_slot(slot);
-    struct bw_evt *e = &ring[slot];
-    e->ts = jiffies_p ? *jiffies_p : 0;
-    e->uid = uid;
-    e->pid = getpid_p ? (u32_t)getpid_p() : 0;
-    e->seq = ++evt_seq;
-    fuse_commit++;              /* v5.2 账本A: 真正落盘才计 */
-    e->type = type;
-    e->n = 1;
-    for (int i = 0; i < PAYLOAD; i++) e->data[i] = 0;
-    if (data) {
-        int lim;
-        if (len == 0) { lim = bbw_strlen(data); if (lim > PAYLOAD - 1) lim = PAYLOAD - 1; }
-        else { lim = len > PAYLOAD - 1 ? PAYLOAD - 1 : len; }
-        for (int i = 0; i < lim; i++) e->data[i] = data[i];
-    }
-    fill_comm(e);
-
-    dedup[dedup_next].type = type;
-    dedup[dedup_next].hash = h;
-    dedup[dedup_next].slot = slot;
-    dedup[dedup_next].seq = e->seq;
-    dedup_next = (dedup_next + 1) % DEDUP_SLOTS;
-
-    ring_head++;
-    if (ring_head - ring_tail > EVT_N) { ring_tail = ring_head - EVT_N; ring_drops++; }
-    bw_lock_r();
+    return n;
 }
 
 /* data = 定长二进制 + 尾部 NUL 字符串 */
@@ -664,12 +619,22 @@ static const char *ptrace_req_name(long r) {
 }
 
 /* ---------- 读取通道 ---------- */
-#define BW_DUMP_PATH "/data/local/tmp/.kpmmondump"
-struct ch_fd { int fd; ulong_t cursor; };
+#define BW_DUMP_PATH  "/data/local/tmp/.kpmmondump"
+#define BW_PEEK_PATH  "/data/local/tmp/.kpmmonpeek"
+struct ch_fd { u32_t pid; int fd; u32_t gen; int mode; };  /* mode: 1=drain 2=peek */
 static struct ch_fd ch_fds[8];
+/* R2: destructive drain only uid 0; shell uid 1000/2000 gets read-only peek */
 static int uid_can_drain(void) {
     long u = getuid_p ? getuid_p() : 9999;
+    return u == 0;
+}
+static int uid_can_peek(void) {
+    long u = getuid_p ? getuid_p() : 9999;
     return u == 0 || u == 2000 || u == 1000;
+}
+static int path_eq(const char *p, const char *lit) {
+    while (*lit && *p && *lit == *p) { lit++; p++; }
+    return *lit == 0 && *p == 0;
 }
 
 /* ---------- syscall 钩子 ---------- */
@@ -718,7 +683,36 @@ static ulong_t pt_regs_44(int nr) {
 #define NR_SIGQUEUEINFO 138
 #define NR_TGSIGQUEUEINFO 240
 
+/* F1: bounded user FP-chain unwind (Mystic ptrace.h: fp=x29@0xE8, lr=x30@0xF0).
+ * read outside any lock via nofault; <=8 frames; strict user-range + monotonic check. */
+#define BW_STACK_CAP 256u
+static ulong_t dbg_stack_cap = 0;
+static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, u32_t pid) {
+    if (dbg_stack_cap >= BW_STACK_CAP || !nofault_read_p) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)tag;
+    *(u32_t *)&d[4] = pid;
+    *(ulong_t *)&d[8] = pc;
+    *(ulong_t *)&d[16] = lr;
+    int n = 0;
+    ulong_t cur = fp;
+    while (n < 7 && cur >= 0x10000UL && cur < 0x800000000000UL) {
+        ulong_t pair[2];
+        if (nofault_read_p(pair, (const void *)cur, 16) != 0) break;
+        ulong_t next_fp = pair[0], ret_pc = pair[1];
+        *(ulong_t *)&d[24 + n * 8] = ret_pc;
+        n++;
+        if (!next_fp || next_fp <= cur || next_fp >= 0x800000000000UL) break;
+        cur = next_fp;
+    }
+    d[80] = (char)n;   /* frame count (<=7), payload bound 88 */
+    dbg_stack_cap++;
+    emit(BW_STACK, d, PAYLOAD);
+}
+
 static void caller_evt(int tag, const char *path, void *f, int nr) {
+    if (dbg_caller_cap >= BW_CALLER_CAP) return;
     ulong_t regs;
     if (regs_mode) {
         regs = ((hook_fargs8_t *)f)->arg0;
@@ -727,14 +721,19 @@ static void caller_evt(int tag, const char *path, void *f, int nr) {
         regs = pt_regs_44(nr);
         if (!regs) return;
     }
+    ulong_t pc = *(ulong_t *)((char *)regs + 0x100);
+    ulong_t lr = *(ulong_t *)((char *)regs + 0xF0);
+    ulong_t fp = *(ulong_t *)((char *)regs + 0xE8);
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = tag;
-    *(ulong_t *)&d[8] = *(ulong_t *)((char *)regs + 0x100);   /* pc */
-    *(ulong_t *)&d[16] = *(ulong_t *)((char *)regs + 0xF0);   /* lr */
+    *(ulong_t *)&d[8] = pc;
+    *(ulong_t *)&d[16] = lr;
     int k = 24;
     for (int i = 0; path && path[i] && k < PAYLOAD - 1; i++) d[k++] = path[i];
-    evt_put(BW_CALLER, d, PAYLOAD);
+    dbg_caller_cap++;
+    emit(BW_CALLER, d, PAYLOAD);
+    fp_stack_emit(tag, pc, lr, fp, getpid_p ? (u32_t)getpid_p() : 0);
 }
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
@@ -743,35 +742,57 @@ static void on_openat(hook_fargs4_t *a, void *ud) {
     char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) { dbg_copyfail++; return; }
     b[95] = 0;
-    if (path_interesting(b)) evt_put(BW_OPENAT, b, 0);
-    if (path_is_proc(b)) caller_evt(1, b, a, NR_OPENAT);
+    int interesting = path_interesting(b);
+    if (interesting) emit(BW_OPENAT, b, 0);
+    /* v6.0: CALLER 扩面到全部 interesting 路径（只记 pc/lr，不读用户 buffer） */
+    if (interesting) caller_evt(BW_OPENAT, b, a, NR_OPENAT);
     /* 路径打包进 local.data2..data7（48B）给 after hook 登记 fd->path */
     {
         char *p = (char *)&a->local.data2;
         for (int i = 0; i < 48; i++) p[i] = 0;
         for (int i = 0; i < 47 && b[i]; i++) p[i] = b[i];
     }
-    const char *a2 = BW_DUMP_PATH, *b2 = b;
-    while (*a2 && *b2 && *a2 == *b2) { a2++; b2++; }
-    if (*a2 == 0 && *b2 == 0 && uid_can_drain()) { dbg_magic++; a->local.data1 = 1; }
+    if (path_eq(b, BW_DUMP_PATH) && uid_can_drain()) { dbg_magic++; a->local.data1 = 1; }
+    else if (path_eq(b, BW_PEEK_PATH) && uid_can_peek()) { dbg_magic++; a->local.data1 = 2; }
 }
 static void on_openat_after(hook_fargs4_t *a, void *ud) {
     (void)ud;
     long fd = (long)a->ret;
-    if (fd < 0) return;
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     char path[48];
     const char *p = (const char *)&a->local.data2;
     int k = 0;
     while (k < 47 && p[k]) { path[k] = p[k]; k++; }
     path[k] = 0;
+    if (fd < 0) {
+        /* v6.0: 失败的 interesting openat 记 PATH_RET（ret=-2 ENOENT / -13 EACCES），
+         * 与 faccessat/statx 的命中判定拼成完整检测面清单；独立 cap 防洪水。 */
+        if (path[0] && path_interesting(path) && dbg_pathret_cap < BW_PATHRET_CAP) {
+            char d[PAYLOAD];
+            for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+            *(int *)&d[0] = BW_OPENAT;
+            *(long *)&d[4] = fd;
+            int j = 16;
+            for (int i = 0; path[i] && j < PAYLOAD - 1; i++) d[j++] = path[i];
+            dbg_pathret_cap++;
+            emit(BW_PATH_RET, d, PAYLOAD);
+        }
+        return;
+    }
     if (path[0]) { fd_put(pid, (int)fd, path); dbg_fdreg++; }
-    if (a->local.data1 != 1) return;
+    if (a->local.data1 == 0) return;
+    u32_t gen = bw_reset_gen();
     for (int i = 0; i < 8; i++) {
-        if (ch_fds[i].fd == fd) { ch_fds[i].cursor = ring_tail; return; }
+        if (ch_fds[i].pid == pid && ch_fds[i].fd == fd) {
+            ch_fds[i].gen = gen; ch_fds[i].mode = (int)a->local.data1; return;
+        }
     }
     for (int i = 0; i < 8; i++) {
-        if (ch_fds[i].fd == -1) { ch_fds[i].fd = fd; ch_fds[i].cursor = ring_tail; return; }
+        if (ch_fds[i].fd == -1) {
+            ch_fds[i].pid = pid; ch_fds[i].fd = fd;
+            ch_fds[i].gen = gen; ch_fds[i].mode = (int)a->local.data1;
+            return;
+        }
     }
 }
 
@@ -782,14 +803,15 @@ static void on_read(hook_fargs3_t *a, void *ud) {
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int slot = -1;
     for (int i = 0; i < 8; i++) {
-        if (ch_fds[i].fd >= 0 && ch_fds[i].fd == fd) { slot = i; break; }
+        if (ch_fds[i].fd >= 0 && ch_fds[i].pid == pid && ch_fds[i].fd == fd &&
+            ch_fds[i].gen == bw_reset_gen()) { slot = i; break; }
     }
     if (slot < 0) {
         /* v4.9.2 无锁快速返回：采样已熔断的 fd 零开销跳过 */
         if (fd_skip_read(pid, fd)) return;
         /* 普通文件读取：fd->路径 + 请求长度（去重后 ×N） */
         u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
-        if (uid_wanted(uid, BW_READ) || uid_wanted(uid, BW_READS)) {
+        if (bw_hook_uid_wanted(uid, BW_READ) || bw_hook_uid_wanted(uid, BW_READS)) {
             char path[FD_PATH_LEN];
             ulong_t reads = 0;
             u32_t nsamp = 0, done = 0;
@@ -802,23 +824,23 @@ static void on_read(hook_fargs3_t *a, void *ud) {
              * last_len(-1) != rdlen 恒真，每次 read 都发事件→洪水熔断。
              * 判定：path 为空(未登记) && len<=8 → 无锁原子计数，每 256 次放行 1 次。
              * 已登记 fd（path 非空）和 type26 采样路径完全不动。 */
-            int emit = (reads == 1 || last_len != rdlen || (reads & 255) == 0);
-            if (emit && path[0] == 0 && rdlen >= 1 && rdlen <= 8) {
-                unsigned int sh = fd_hash(pid, fd);
-                u32_t sc = __atomic_add_fetch(&sr_throttle[sh], 1, __ATOMIC_RELAXED);
-                if (sc == 1) {   /* 首次占用：记录归属供 status 精确计数（无锁，写一次） */
-                    __atomic_store_n(&sr_pid[sh], pid, __ATOMIC_RELAXED);
-                    __atomic_store_n(&sr_fd[sh], fd, __ATOMIC_RELAXED);
+            int do_emit = (reads == 1 || last_len != rdlen || (reads & 255) == 0);
+            if (do_emit && path[0] == 0 && rdlen >= 1 && rdlen <= 8) {
+                int created = 0;
+                int sh = sr_slot(pid, fd, &created);
+                if (sh >= 0) {
+                    u32_t sc = __atomic_add_fetch(&sr_throttle[sh], 1, __ATOMIC_RELAXED);
+                    (void)created;
+                    if (((sc - 1) & SR_THROTTLE_MASK) != 0) do_emit = 0;  /* 首次+每256次放行 1 条 */
                 }
-                if (((sc - 1) & SR_THROTTLE_MASK) != 0) emit = 0;  /* 首次+每256次放行 1 条 */
             }
-            if (emit) {
+            if (do_emit) {
                 char d[PAYLOAD];
                 for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
                 *(int *)&d[0] = fd;
                 *(int *)&d[4] = rdlen;
                 for (int i = 0; i < PAYLOAD - 8 && path[i]; i++) d[8 + i] = path[i];
-                evt_put(BW_READ, d, PAYLOAD);
+                emit(BW_READ, d, PAYLOAD);
             }
 
             /* /proc/self/maps 连续 64B 块采样（上限 2048 条） */
@@ -838,7 +860,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = (int)sysarg(a, 2);
                         *(ulong_t *)&s[8] = start;
-                        evt_put(BW_READS, s, PAYLOAD);
+                        emit(BW_READS, s, PAYLOAD);
                     }
                 }
             }
@@ -857,7 +879,7 @@ static void on_read(hook_fargs3_t *a, void *ud) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = len;
                         *(ulong_t *)&s[8] = start;
-                        evt_put(BW_READ_SAMPLE, s, PAYLOAD);
+                        emit(BW_READ_SAMPLE, s, PAYLOAD);
                         dbg_readsample++;
                     }
                 }
@@ -879,22 +901,19 @@ static void on_read(hook_fargs3_t *a, void *ud) {
     ulong_t count = sysarg(a, 2);
     char *ubuf = (char *)sysarg(a, 1);
     if (!ubuf || !count || !copy_to_user_p) { a->skip_origin = 1; a->ret = 0; return; }
-    ulong_t cursor = ch_fds[slot].cursor;
     ulong_t copied = 0;
-    while (copied + EVT_SZ <= count && cursor < ring_head) {
-        const char *src = (const char *)ring + (cursor % EVT_N) * EVT_SZ;
-        if (copy_to_user_p(ubuf + copied, src, EVT_SZ) != 0) break;
-        copied += EVT_SZ; cursor++;
-    }
-    ch_fds[slot].cursor = cursor;
-    if (copied == 0) ch_fds[slot].fd = -1;
+    bw_ulong_t ring_drops = 0;
+    copied = bw_ring_drain(ubuf, count, ch_fds[slot].mode == 2 ? 1 : 0, &ring_drops);
+    /* drain 全局按 seq 消费；peek 每次 open 只出一份快照，随后 EOF */
+    if (copied == 0 && ch_fds[slot].mode != 2) ch_fds[slot].fd = -1;
+    if (copied > 0 && ch_fds[slot].mode == 2) ch_fds[slot].fd = -1;
     a->skip_origin = 1;
     a->ret = copied;
     char info[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) info[i] = 0;
     *(int *)&info[0] = fd;
     *(int *)&info[4] = (int)(copied / EVT_SZ);
-    evt_put(BW_READCH, info, 8);
+    emit(BW_READCH, info, 8);
 }
 
 /* v5.0 PROC_READ after: read 返回后采样用户缓冲真实内容。
@@ -927,7 +946,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
             *(int *)&s[4] = 64;
             *(ulong_t *)&s[8] = (ulong_t)(b * 64);   /* 块偏移 */
             for (int i = 0; i < 7 && pp[i]; i++) s[16 + i] = pp[i];
-            evt_put(BW_PROC_READ, s, PAYLOAD);
+            emit(BW_PROC_READ, s, PAYLOAD);
         }
         return;
     }
@@ -942,7 +961,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
         *(int *)&s[4] = (int)n;
         *(ulong_t *)&s[8] = off;
         for (int i = 0; i < 7 && pp[i]; i++) s[16 + i] = pp[i];
-        evt_put(BW_PROC_READ, s, PAYLOAD);
+        emit(BW_PROC_READ, s, PAYLOAD);
     }
 }
 
@@ -954,16 +973,18 @@ static void on_close(hook_fargs1_t *a, void *ud) {
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     fd_get(pid, fd, path, sizeof(path));
     pack_str_event(d, &fd, 4, path);
-    evt_put(BW_CLOSE, d, PAYLOAD);
+    emit(BW_CLOSE, d, PAYLOAD);
     fd_del(pid, fd);
+    for (int i = 0; i < 8; i++) {
+        if (ch_fds[i].pid == pid && ch_fds[i].fd == fd) { ch_fds[i].fd = -1; ch_fds[i].pid = 0; }
+    }
 }
 static void on_exit(hook_fargs1_t *a, void *ud) {
     (void)ud;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);
-    if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
-    evt_put(BW_EXIT, d, 4);
+    emit(BW_EXIT, d, 4);
 }
 static void path_ret_before(hook_local_t *local, int which, const char *b) {
     /* which = BW_* 事件类型；路径存 local.data2..7 (48B) 供 after 带出 */
@@ -983,7 +1004,7 @@ static void path_ret_after(hook_fargs4_t *a, void *ud) {
     for (int i = 0; i < 60 && p[i]; i++) d[16 + i] = p[i];   /* v5.5.5: path 前 12B → 60B（修复 /proc/32429/ 截断） */
     if ((int)a->local.data0 == BW_STATX)                    /* v5.5.5: statx mask 从 d[30] 挪到 d[12]，给长路径让位 */
         *(int *)&d[12] = (int)a->local.data1;
-    evt_put(BW_PATH_RET, d, PAYLOAD);
+    emit(BW_PATH_RET, d, PAYLOAD);
 }
 
 static void on_statx(hook_fargs5_t *a, void *ud) {
@@ -993,9 +1014,10 @@ static void on_statx(hook_fargs5_t *a, void *ud) {
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
     b[95] = 0;
     if (path_interesting(b)) {
-        evt_put(BW_STATX, b, 0);
+        emit(BW_STATX, b, 0);
         path_ret_before(&a->local, BW_STATX, b);
         a->local.data1 = sysarg(a, 2);   /* statx mask → after 带出 */
+        caller_evt(BW_STATX, b, a, 0);
     }
 }
 static void on_connect(hook_fargs3_t *a, void *ud) {
@@ -1005,7 +1027,7 @@ static void on_connect(hook_fargs3_t *a, void *ud) {
     if (nofault_read_p && sysarg(a, 1))
         nofault_read_p(d, (const void *)sysarg(a, 1), 16);
     *(int *)&d[16] = (int)sysarg(a, 0);
-    evt_put(BW_CONNECT, d, 20);
+    emit(BW_CONNECT, d, 20);
 }
 static void on_sendto(hook_fargs6_t *a, void *ud) {
     (void)ud;
@@ -1014,7 +1036,7 @@ static void on_sendto(hook_fargs6_t *a, void *ud) {
     *(int *)&d[0] = (int)sysarg(a, 0);
     *(int *)&d[4] = (int)sysarg(a, 2);
     *(int *)&d[8] = (int)sysarg(a, 3);
-    evt_put(BW_SENDTO, d, 12);
+    emit(BW_SENDTO, d, 12);
 }
 static void on_getdents(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -1022,12 +1044,12 @@ static void on_getdents(hook_fargs3_t *a, void *ud) {
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);
     *(int *)&d[4] = (int)sysarg(a, 2);
-    evt_put(BW_GETDENTS, d, 8);
+    emit(BW_GETDENTS, d, 8);
     {
         char gp[64];
         u32_t gpid = getpid_p ? (u32_t)getpid_p() : 0;
         fd_get(gpid, (int)sysarg(a, 0), gp, sizeof(gp));
-        if (path_is_proc(gp)) caller_evt(2, gp, a, NR_GETDENTS64);
+        if (path_interesting(gp)) caller_evt(BW_GETDENTS, gp, a, NR_GETDENTS64);
     }
     a->local.data0 = (ulong_t)sysarg(a, 1);   /* dirent buf，after 用 */
     a->local.data1 = (ulong_t)sysarg(a, 0);   /* fd */
@@ -1042,23 +1064,26 @@ static void on_getdents_after(hook_fargs3_t *a, void *ud) {
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int fd = (int)a->local.data1;
     u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
-    if (!uid_wanted(uid, BW_DIRENT)) return;
+    if (!bw_hook_uid_wanted(uid, BW_DIRENT)) return;
     char *buf = (char *)a->local.data0;
     long pos = 0;
-    while (pos + 19 <= n) {
+    long lim = n < 65536 ? n : 65536;   /* v6.0 G9: 单次有界 64KB / 128 dirent */
+    int entries = 0;
+    while (pos + 19 <= lim && entries < 128) {
         unsigned short reclen = 0;
         if (nofault_read_p(&reclen, buf + pos + 16, 2) != 0) break;
-        if (reclen < 19 || pos + reclen > n) break;
+        if (reclen < 19 || pos + reclen > lim) break;
         char name[32];
         for (int i = 0; i < 31; i++) name[i] = 0;
         nofault_read_p(name, buf + pos + 19, 31);  /* d_name */
+        entries++;
         if (name[0]) {
             char d[PAYLOAD];
             for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
             *(int *)&d[0] = fd;
             *(int *)&d[4] = (int)pid;
             for (int i = 0; i < 40 && name[i]; i++) d[8 + i] = name[i];
-            evt_put(BW_DIRENT, d, PAYLOAD);
+            emit(BW_DIRENT, d, PAYLOAD);
         }
         pos += reclen;
     }
@@ -1066,22 +1091,22 @@ static void on_getdents_after(hook_fargs3_t *a, void *ud) {
 static void on_readlinkat(hook_fargs4_t *a, void *ud) {
     (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) { evt_put(BW_READLINKAT, b, 0); path_ret_before(&a->local, BW_READLINKAT, b); }
+    b[95] = 0; if (path_interesting(b)) { emit(BW_READLINKAT, b, 0); path_ret_before(&a->local, BW_READLINKAT, b); caller_evt(BW_READLINKAT, b, a, 0); }
 }
 static void on_faccessat(hook_fargs3_t *a, void *ud) {
     (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) { evt_put(BW_FACCESSAT, b, 0); path_ret_before(&a->local, BW_FACCESSAT, b); }
+    b[95] = 0; if (path_interesting(b)) { emit(BW_FACCESSAT, b, 0); path_ret_before(&a->local, BW_FACCESSAT, b); caller_evt(BW_FACCESSAT, b, a, 0); }
 }
 static void on_fstatat(hook_fargs4_t *a, void *ud) {
     (void)ud; a->local.data0 = 0; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 1), 95) <= 0) return;
-    b[95] = 0; if (path_interesting(b)) { evt_put(BW_FSTATAT, b, 0); path_ret_before(&a->local, BW_FSTATAT, b); }
+    b[95] = 0; if (path_interesting(b)) { emit(BW_FSTATAT, b, 0); path_ret_before(&a->local, BW_FSTATAT, b); caller_evt(BW_FSTATAT, b, a, 0); }
 }
 static void on_execve(hook_fargs3_t *a, void *ud) {
     (void)ud; char b[96];
     if (bbw_copy_path(b, (const void *)sysarg(a, 0), 95) <= 0) return;
-    b[95] = 0; evt_put(BW_EXECVE, b, 0);
+    b[95] = 0; emit(BW_EXECVE, b, 0);
 }
 static void on_socket(hook_fargs3_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
@@ -1089,7 +1114,7 @@ static void on_socket(hook_fargs3_t *a, void *ud) {
     *(int *)&d[0] = (int)sysarg(a, 0);
     *(int *)&d[4] = (int)sysarg(a, 1);
     *(int *)&d[8] = (int)sysarg(a, 2);
-    evt_put(BW_SOCKET, d, 12);
+    emit(BW_SOCKET, d, 12);
 }
 /* ===== v5.1 新增：自杀前置准备 / 反调试拓扑 / 完整性校验读 =====
  * 全部只记 syscall 参数、不 nofault 读用户 buffer——避免内容采样洪水，
@@ -1102,7 +1127,7 @@ static void on_sigaction(hook_fargs4_t *a, void *ud) {
      * 只记 sig + act 指针是否为 NULL（非 NULL=安装 handler，自杀/崩溃前置准备） */
     *(int *)&d[0] = (int)sysarg(a, 0);              /* signum */
     *(ulong_t *)&d[8] = sysarg(a, 1);               /* act 指针（0=仅查询） */
-    evt_put(BW_SIGACTION, d, 16);
+    emit(BW_SIGACTION, d, 16);
 }
 static void on_sigaltstack(hook_fargs2_t *a, void *ud) {
     (void)ud;
@@ -1111,7 +1136,7 @@ static void on_sigaltstack(hook_fargs2_t *a, void *ud) {
     /* sigaltstack(const stack_t *ss, stack_t *old_ss) — 只记 ss 指针
      * xcrash 装备用信号栈会调这里；ss!=0 = 启用 */
     *(ulong_t *)&d[0] = sysarg(a, 0);               /* ss 指针 */
-    evt_put(BW_SIGALTSTACK, d, 8);
+    emit(BW_SIGALTSTACK, d, 8);
 }
 static void on_schedaff(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -1121,7 +1146,7 @@ static void on_schedaff(hook_fargs3_t *a, void *ud) {
      * 反调试/反模拟器常查 CPU 拓扑判断是否跑在特定环境 */
     *(int *)&d[0] = (int)sysarg(a, 0);              /* pid */
     *(int *)&d[4] = (int)sysarg(a, 1);              /* cpusetsize */
-    evt_put(BW_SCHEDAFF, d, 8);
+    emit(BW_SCHEDAFF, d, 8);
 }
 static void on_pread(hook_fargs4_t *a, void *ud) {
     (void)ud;
@@ -1134,7 +1159,7 @@ static void on_pread(hook_fargs4_t *a, void *ud) {
     *(int *)&d[4] = (int)sysarg(a, 2);   /* count */
     *(long *)&d[8] = off;                /* offset */
     if (dbg_pread_param < BW_PREAD_PARAM_CAP) {
-        evt_put(BW_PREAD, d, 16);
+        emit(BW_PREAD, d, 16);
         dbg_pread_param++;
     }
     /* after 采样：存 buf 指针 + offset + fd 到 local（skill 铁律：before 无条件写全） */
@@ -1163,7 +1188,7 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
         *(int *)&s[0] = fd;
         *(int *)&s[4] = 64;
         *(long *)&s[8] = base_off + b * 64;   /* 真实文件偏移 */
-        evt_put(BW_PREAD_SAMPLE, s, PAYLOAD);
+        emit(BW_PREAD_SAMPLE, s, PAYLOAD);
         dbg_pread_sample++;
     }
 }
@@ -1184,7 +1209,7 @@ static void on_prctl(hook_fargs5_t *a, void *ud) {
     *(int *)&d[0] = (int)sysarg(a, 0);              /* option */
     *(ulong_t *)&d[8] = sysarg(a, 1);               /* arg2 */
     *(ulong_t *)&d[16] = sysarg(a, 2);              /* arg3 */
-    evt_put(BW_PRCTL, d, 24);
+    emit(BW_PRCTL, d, 24);
     dbg_newhook_cap++;
 }
 
@@ -1196,7 +1221,7 @@ static void on_personality(hook_fargs1_t *a, void *ud) {
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);              /* personality 值 */
-    evt_put(BW_PERSONALITY, d, 8);
+    emit(BW_PERSONALITY, d, 8);
     dbg_newhook_cap++;
 }
 
@@ -1212,26 +1237,54 @@ static void on_kcmp(hook_fargs5_t *a, void *ud) {
     *(int *)&d[8] = (int)sysarg(a, 2);              /* type */
     *(ulong_t *)&d[16] = sysarg(a, 3);              /* idx1 */
     *(ulong_t *)&d[24] = sysarg(a, 4);              /* idx2 */
-    evt_put(BW_KCMP, d, 32);
+    emit(BW_KCMP, d, 32);
     dbg_newhook_cap++;
 }
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
     (void)ud;
     ulong_t flags = sysarg(a, 0);
+    a->local.data0 = flags;   /* after 用 */
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     if (flags & CLONE_THREAD) {
-        /* v5.0 #5: 线程创建也记（旧版直接 return 丢掉）——检测线程诞生的
-         * 唯一 syscall 层信号。evt_put 内部 uid 门控保证只记目标 app。
-         * v5.2: 目标 app 自己的线程风暴也需限流，前 512 条已足够看检测线程诞生。 */
-        if (++clone_cap_thread > CLONE_CAP_THR) return;
         *(ulong_t *)&d[0] = flags;
-        evt_put(BW_CLONE_THREAD, d, 8);
+        emit(BW_CLONE_THREAD, d, 8);
         return;
     }
     *(ulong_t *)&d[0] = flags;
-    evt_put(BW_CLONE_PROC, d, 8);
+    emit(BW_CLONE_PROC, d, 8);
+}
+/* F2: clone 返回子 pid/tid + 父 pid/tid + flags，重建进程/线程树与代际 */
+static void on_clone_after(hook_fargs5_t *a, void *ud) {
+    (void)ud;
+    long child = (long)a->ret;
+    if (child <= 0) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)child;
+    *(int *)&d[4] = (int)(getpid_p ? getpid_p() : 0);
+    *(ulong_t *)&d[8] = a->local.data0;
+    emit(BW_CLONE_RET, d, 16);
+}
+/* F5: mincore(addr, len, vec) — VMA 隐藏后的地址间隙探测 */
+static void on_mincore(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(ulong_t *)&d[0] = sysarg(a, 0);
+    *(ulong_t *)&d[8] = sysarg(a, 1);
+    emit(BW_MINCORE, d, 16);
+}
+/* F5: pidfd_send_signal(pidfd, sig, info, flags) — kill 家族外的第二条致命信号路径 */
+static void on_pidfd_send_signal(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)sysarg(a, 0);
+    *(int *)&d[4] = (int)sysarg(a, 1);
+    *(int *)&d[8] = (int)sysarg(a, 3);
+    emit(BW_PIDFD_SIGNAL, d, 12);
 }
 static void on_ptrace(hook_fargs4_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
@@ -1246,7 +1299,7 @@ static void on_ptrace(hook_fargs4_t *a, void *ud) {
     for (int i = 0; tag[i] && k < PAYLOAD-1; i++) d[k++] = tag[i];
     for (int i = 0; nm[i] && k < PAYLOAD-1; i++) d[k++] = nm[i];
     d[k] = 0;
-    evt_put(BW_PTRACE, d, PAYLOAD);
+    emit(BW_PTRACE, d, PAYLOAD);
     a->local.data0 = (ulong_t)req;    /* after 用 */
 }
 /* ptrace after: v5.0 #2 — 只记 TRACEME(0) 的返回值（进程内反调试自检）。
@@ -1264,7 +1317,7 @@ static void on_ptrace_after(hook_fargs4_t *a, void *ud) {
     int k = 12;
     for (int i = 0; nm[i] && k < PAYLOAD-1; i++) d[k++] = nm[i];
     d[k] = 0;
-    evt_put(BW_PTRACE_RET, d, PAYLOAD);
+    emit(BW_PTRACE_RET, d, PAYLOAD);
 }
 /* v5.5.4: 信号类事件附用户态调用栈寄存器（pc/lr/fp/sp），用于 KILL_SITE 调用者回溯。
  * arm64 struct pt_regs: regs[31]@0x00..0xF7 | sp@0xF8 | pc@0x100 | pstate@0x108。
@@ -1303,8 +1356,8 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig, struct kill_sit
     *(ulong_t *)&d[36] = k.sp;
     /* v5.2: 信号类绕过 uid 门控(全 uid 记)，是洪水大头。前 256 条完整保留
      * (谁杀了目标/自杀信号的证据)，超额重复脉冲在入口就丢，不进锁+hash。 */
-    if (++sig_cap_kill > SIG_CAP_KILL) return;
-    evt_put(type, d, 44);   /* v5.5.4: pc/lr/fp/sp 四寄存器 (12+32=44B) */
+    emit(type, d, 44);   /* v5.5.4: pc/lr/fp/sp 四寄存器 (12+32=44B) */
+    fp_stack_emit(type, k.pc, k.lr, k.fp, getpid_p ? (u32_t)getpid_p() : 0);
 }
 static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_KILL)); }
 static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGKILL)); }
@@ -1313,8 +1366,7 @@ static void on_exit_group(hook_fargs1_t *a, void *ud) {
     (void)ud; char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);
-    if (++sig_cap_exit > SIG_CAP_EXIT) return;   /* v5.2: 退出类入口限流 */
-    evt_put(BW_EXIT_GROUP, d, 4);
+    emit(BW_EXIT_GROUP, d, 4);
 }
 static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_SIGQUEUE, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_SIGQUEUEINFO)); }
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
@@ -1335,7 +1387,7 @@ static struct hook_ent ents[] = {
     {"sys_newfstatat", 4, on_fstatat, path_ret_after, 0, 0},
     {"sys_execve", 3, on_execve, 0, 0},
     {"sys_socket", 3, on_socket, 0, 0},
-    {"sys_clone", 5, on_clone, 0, 0},
+    {"sys_clone", 5, on_clone, on_clone_after, 0, 0},
     {"sys_ptrace", 4, on_ptrace, on_ptrace_after, 0, 0},
     {"sys_kill", 2, on_kill, 0, 0},
     {"sys_tgkill", 3, on_tgkill, 0, 0},
@@ -1349,67 +1401,102 @@ static struct hook_ent ents[] = {
     {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
     {"sys_prctl", 5, on_prctl, 0, 0, 0},
     {"sys_personality", 1, on_personality, 0, 0, 0},
-    /* v5.7.1 4.4: sys_kcmp 是 8 字节 weak stub（紧邻 copy_namespaces，间距 0x8），
-     * hook_wrap 的 16B trampoline 会写穿；4.4 改挂 syscall 表项，4.19 仍走 hook_wrap。 */
+    /* F5: mincore / pidfd_send_signal / openat2 (all present in Mystic 4.19 unistd.h) */
+    {"sys_mincore", 3, on_mincore, 0, 0, 0, 232},
+    {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424},
+    {"sys_openat2", 6, on_openat, 0, 0, 0, 437},
+    /* v5.7.1 4.4: sys_kcmp 8B weak stub -> syscall table hook (fp nr=272) */
     {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
 static void ring_clear(void) {
-    bw_lock_a();
-    ring_head = 0; ring_tail = 0; evt_seq = 0; ring_drops = 0;
-    fuse_reset();     /* v5.2: 两个门全部状态重置（规则23: clear 不能留旧基线） */
-    for (int i = 0; i < DEDUP_SLOTS; i++) dedup[i].hash = 0;
-    dedup_next = 0;
-    dbg_readsample = 0;   /* v5.0 #3: clear 后 type26 采样计数复位，否则永久停摆 */
-    dbg_pread_sample = 0; /* v5.1: clear 后 pread 采样计数复位 */
-    dbg_pread_param = 0;  /* v5.1: clear 后 pread 参数事件计数复位 */
-    dbg_newhook_cap = 0;      /* v5.4: clear 后 prctl/personality/kcmp 计数复位 */
-    /* v5.5: 未登记短读节流表全部清零（规则23: clear 不留旧基线，否则首轮256次被吞） */
-    for (int i = 0; i < FD_TABLE_N; i++) {
-        __atomic_store_n(&sr_throttle[i], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&sr_pid[i], 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&sr_fd[i], 0, __ATOMIC_RELAXED);
+    bw_ring_reset();     /* per-CPU ring/dedup/seq + fuse/freeze/stop_reason 全部归零 */
+    dbg_readsample = 0;
+    dbg_pread_sample = 0;
+    dbg_pread_param = 0;
+    dbg_newhook_cap = 0;
+    dbg_caller_cap = 0;
+    dbg_pathret_cap = 0;
+    dbg_stack_cap = 0;
+    dbg_fd_evict = 0;
+    sr_throttle_clear();
+    for (int i = 0; i < 8; i++) {
+        ch_fds[i].pid = 0; ch_fds[i].fd = -1; ch_fds[i].gen = 0; ch_fds[i].mode = 0;
     }
-    for (int i = 0; i < 8; i++) { ch_fds[i].fd = -1; ch_fds[i].cursor = 0; }
-    bw_lock_r();
     fd_table_clear();
     rs_table_clear();
 }
-static u32_t parse_u32(const char *s) {
-    u32_t v = 0;
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (u32_t)(*s - '0'); s++; }
-    return v;
+
+static int arg_eq(const char *a, const char *prefix, int plen) {
+    for (int i = 0; i < plen; i++) if (a[i] != prefix[i]) return 0;
+    return 1;
 }
 
 void bbw_ctl(const char *args, char *out, int outlen) {
-    if (args && args[0] == 'c') {          /* clear */
-        ring_clear();
-        pr_info("[KPMMON] ring cleared");
-    } else if (args && args[0] == 'u') {   /* uid=NNNN — 布防，重置熔断基线 */
-        const char *p = args;
-        while (*p && *p != '=') p++;
-        if (*p == '=') {
-            target_uid = parse_u32(p + 1);
-            fuse_reset();                  /* v5.2: 双账本全部状态重置（clear 无旧基线） */
-            pr_info("[KPMMON] ARM uid=%u commit_budget=%u raw_cap=%u", target_uid, ARM_MAX_COMMIT, ARM_MAX_RAW);
+    if (args && *args) {
+        if (arg_eq(args, "comm=", 5) || arg_eq(args, "pid=", 4) ||
+            arg_eq(args, "path=", 5) || arg_eq(args, "sig=", 4) ||
+            arg_eq(args, "sig_from=", 9) || arg_eq(args, "sig_to=", 7) ||
+            arg_eq(args, "fltclear", 8)) {
+            bw_filter_ctl(args);
+        } else if (arg_eq(args, "clear", 5)) {
+            ring_clear();
+            pr_info("[KPMMON] ring cleared");
+        } else if (arg_eq(args, "uid=", 4)) {
+            u32_t u = 0;
+            const char *q = args + 4;
+            while (*q >= '0' && *q <= '9') { u = u * 10 + (u32_t)(*q - '0'); q++; }
+            bw_filter_set_uid(u);
+            bw_fuse_reset();
+            pr_info("[KPMMON] ARM uid=%u commit_budget=%u raw_cap=%u",
+                    u, BW_ARM_MAX_COMMIT, BW_ARM_MAX_RAW);
+        } else if (arg_eq(args, "off", 3)) {
+            bw_filter_set_uid(BW_UID_SILENT);
+            bw_fuse_reset();
+            pr_info("[KPMMON] DISARM -> silent");
+        } else if (arg_eq(args, "stage=", 6)) {
+            int m = 0;
+            const char *q = args + 6;
+            while (*q >= '0' && *q <= '9') { m = m * 10 + (*q - '0'); q++; }
+            bw_set_stage(m);
+            pr_info("[KPMMON] stage mask=0x%x", bw_stage_mask());
+        } else if (arg_eq(args, "freeze_on_kill=", 15)) {
+            bw_set_freeze_on_kill(args[15] == '1');
+            pr_info("[KPMMON] freeze_on_kill=%d", bw_freeze_on_kill());
+        } else if (arg_eq(args, "mark=", 5)) {
+            char tag[32];
+            int k = 0;
+            while (k < 31 && args[5 + k] && k < 31) { tag[k] = args[5 + k]; k++; }
+            tag[k] = 0;
+            if (k > 0) emit(BW_LIFECYCLE, tag, 0);
+            pr_info("[KPMMON] mark=%s", tag);
+        } else if (arg_eq(args, "selftest", 8)) {
+            pr_info("[KPMMON] SELFTEST uid=%d pid=%d c2u=%d nf=%d regs=%d comm=%d cpus=%u per_cpu=%u cntfrq=%u stage=0x%x",
+                    getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
+                    nofault_read_p ? 1 : 0, regs_mode, comm_off,
+                    bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
+            emit(BW_LIFECYCLE, "v6.0.0-selftest", 0);
+        } else {
+            goto do_status;
         }
-    } else if (args && args[0] == 'o') {   /* off — 手动回静默 */
-        target_uid = UID_SILENT;
-        fuse_reset();
-        pr_info("[KPMMON] DISARM -> silent");
     } else {
-        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d",
-                evt_seq, ring_head, ring_drops,
-                target_uid == UID_SILENT ? "silent" : (target_uid ? "uid" : "all-apps"), comm_off);
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu caps sig=%u exit=%u thread=%u diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu readhit=%lu pread=%lu/%lu",
-                fuse_tripped, fuse_commit, ARM_MAX_COMMIT, fuse_events, ARM_MAX_RAW, fuse_drop,
-                sig_cap_kill, sig_cap_exit, clone_cap_thread,
-                dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_readhit,
-                dbg_pread_param, dbg_pread_sample);
-        /* v5.5: 未登记短读的精确计数（真实次数，未受 1/256 节流压缩）。
-         * 只在 status 调用时扫描 1024 槽 O(1024)，热路径零额外开销。
-         * 输出：活动槽数 / 总次数 / 最热槽(pid,fd,次数)。 */
+do_status:
+        u32_t tu = bw_filter_uid();
+        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d cpus=%u per_cpu=%u cntfrq=%u gen=%u stage=0x%x freeze_on_kill=%d frozen=%d stop=%s",
+                bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total(),
+                tu == BW_UID_SILENT ? "silent" : (tu ? "uid" : "all-apps"),
+                comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
+                bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
+                bw_frozen(), bw_stop_reason());
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu caller=%lu pathret=%lu stack=%lu",
+                bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
+                bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
+                bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
+                bw_drop_class(4), bw_drop_class(5), bw_drop_class(6),
+                dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_fd_evict,
+                dbg_readhit, dbg_pread_param, dbg_pread_sample,
+                dbg_caller_cap, dbg_pathret_cap, dbg_stack_cap);
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;
@@ -1445,16 +1532,16 @@ void bbw_install(void) {
         copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
         c2u_raw = 1;
     }
-    jiffies_p = (ulong_t *)kallsyms_lookup_name("jiffies");
     derive_comm_off();
     regs_mode = kallsyms_lookup_name("sys_openat") ? 0 : 1;
-    ring_clear();
+    bw_filter_reset();
+    bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v5.7.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d jif=%d comm=%d arm64sys=%d",
+    pr_info("[KPMMON] v6.0.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
-            nofault_read_p ? 1 : 0, regs_mode, jiffies_p ? 1 : 0,
-            comm_off, compat_arm64);
+            nofault_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
+            bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq());
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
@@ -1462,24 +1549,27 @@ void bbw_install(void) {
         found++;
         hook_err_t err;
         if (!regs_mode && ents[i].fp_nr) {
-            /* 4.4：短 stub 函数改挂 syscall 表项，不 patch 函数体 */
             err = hook_syscalln(ents[i].fp_nr, ents[i].nargs,
                                 ents[i].before, ents[i].after, 0);
             if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s (fp nr=%d)", ents[i].sym, ents[i].fp_nr); }
             else pr_info("[KPMMON] fp hook fail %s nr=%d err=%d", ents[i].sym, ents[i].fp_nr, err);
             continue;
         }
-        err = hook_wrap(ents[i].addr, ents[i].nargs,
-                        ents[i].before, ents[i].after, 0);
+        /* 4.19 __arm64_sys_*(const struct pt_regs*) is a 1-arg wrapper (Mystic syscall.c:39);
+         * 4.4 sys_* uses direct args with true nargs. */
+        int argno = regs_mode ? 1 : ents[i].nargs;
+        err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
         if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
         else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    evt_put(BW_LIFECYCLE, "v5.7.1-init", 0);
+    emit(BW_LIFECYCLE, "v6.0.0-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
+    /* G2: mark ring_off first, unhook all, wait in-flight put/drain, then vfree */
+    bw_set_freeze_on_kill(0);
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) {
             if (!regs_mode && ents[i].fp_nr)
@@ -1489,5 +1579,7 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v5.7.1 exit seq=%u head=%lu drops=%lu", evt_seq, ring_head, ring_drops);
+    pr_info("[KPMMON] v6.0.0 exit seq=%u head=%lu drops=%lu",
+            bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
+    bw_ring_shutdown();
 }

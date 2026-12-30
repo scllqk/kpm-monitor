@@ -1,0 +1,4 @@
+7a000000-7a020000 r-xp 00001000 07:01 12345  '/data/app/base.apk!/lib/arm64-v8a/libfoo.so'
+7a020000-7a030000 r--p 00000000 07:01 12345  /data/app/base.apk!/lib/arm64-v8a/libfoo.so
+7b000000-7b040000 r-xp 00000000 07:01 99  /apex/com.android.runtime/lib64/bionic/libc.so
+7ff0000000-7ff1000000 ---p 00000000 00:00 0  [anon:stack]
