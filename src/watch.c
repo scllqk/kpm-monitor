@@ -1520,7 +1520,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.9-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.10-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1586,7 +1586,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.9 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.10 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1617,11 +1617,15 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.9-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.10-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
-    /* 先 ring_off + 等在途回调归零，再逐项拆钩子。 */
+    /* 先抓统计再 shutdown（shutdown 会释放 ring 并把 g_hdr 置 0），
+     * 否则下面打印 head/drops 必 NULL 解引用 Oops。 */
+    bw_u32_t seq = bw_ring_seq();
+    bw_ulong_t head = bw_ring_head_total();
+    bw_ulong_t drops = bw_ring_drops_total();
     bw_set_freeze_on_kill(0);
     bw_ring_shutdown();
     for (unsigned int i = 0; i < ENT_N; i++) {
@@ -1633,6 +1637,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.9 exit seq=%u head=%lu drops=%lu",
-            bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
+    pr_info("[KPMMON] v6.0.10 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }

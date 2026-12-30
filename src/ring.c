@@ -152,7 +152,8 @@ void bw_ring_init(void) {
 }
 
 void bw_ring_shutdown(void) {
-    __atomic_store_n(&ring_off, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&ring_off, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     bw_u32_t wait = 0;
     while ((__atomic_load_n(&active_put, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&active_drain, __ATOMIC_ACQUIRE)) && wait < 20000000u) {
@@ -318,11 +319,17 @@ static int bw_should_freeze(bw_u16_t type, const char *data, int len, bw_u32_t u
 }
 
 int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
-    if (!bw_fuse_ok()) return 0;
-    if (!(bw_stage_mask() & stage)) return 0;
-    bw_u32_t uid = (bw_u32_t)bw_hook_getuid();
-    if (!bw_hook_uid_wanted(uid, type)) return 0;
-    if (!bw_filter_ok(uid, type, data, len)) return 0;
+    int ok = 0;
+    bw_u32_t uid = 0;
+    /* v6.0.10: 先登记 in-flight 再检查 ring_off（seq_cst 与 shutdown 配对），
+     * 防止 shutdown 释放 g_hdr/g_slots 后这里才解引用导致 NULL 解引用 Oops。 */
+    __atomic_add_fetch(&active_put, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_slots) goto out;
+    if (!bw_fuse_ok()) goto out;
+    if (!(bw_stage_mask() & stage)) goto out;
+    uid = (bw_u32_t)bw_hook_getuid();
+    if (!bw_hook_uid_wanted(uid, type)) goto out;
+    if (!bw_filter_ok(uid, type, data, len)) goto out;
 
     bw_u32_t cpu = cur_cpu();
     struct bw_ring_hdr *h = &g_hdr[cpu];
@@ -331,31 +338,29 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     if (used >= g_per_cpu || (used > (g_per_cpu * 3u) / BW_HIGH_WATER_DIV &&
                               !bw_is_priority(type))) {
         bw_account_drop(type, used < g_per_cpu);
-        return 0;
+        goto out;
     }
     /* R8: caller/stack/pathret caps enforced AFTER uid + dynamic filter so
      * non-target process activity never starves target-side call-chain evidence. */
     if (type == 40) {
-        if (__atomic_add_fetch(&cap_caller, 1, __ATOMIC_RELAXED) > BW_CALLER_CAP) return 0;
+        if (__atomic_add_fetch(&cap_caller, 1, __ATOMIC_RELAXED) > BW_CALLER_CAP) goto out;
     } else if (type == 41) {
-        if (__atomic_add_fetch(&cap_stack, 1, __ATOMIC_RELAXED) > BW_STACK_CAP) return 0;
+        if (__atomic_add_fetch(&cap_stack, 1, __ATOMIC_RELAXED) > BW_STACK_CAP) goto out;
     } else if (type == 30) {
-        if (__atomic_add_fetch(&cap_pathret, 1, __ATOMIC_RELAXED) > BW_PATHRET_CAP) return 0;
+        if (__atomic_add_fetch(&cap_pathret, 1, __ATOMIC_RELAXED) > BW_PATHRET_CAP) goto out;
     }
     /* caps AFTER all filters so rejected signals never consume "who killed" budget */
     if (type >= 9 && type <= 14) {
-        if (__atomic_add_fetch(&sig_cap_kill, 1, __ATOMIC_RELAXED) > BW_SIG_CAP_KILL) return 0;
+        if (__atomic_add_fetch(&sig_cap_kill, 1, __ATOMIC_RELAXED) > BW_SIG_CAP_KILL) goto out;
     } else if (type == 12 || type == 18) {
-        if (__atomic_add_fetch(&sig_cap_exit, 1, __ATOMIC_RELAXED) > BW_SIG_CAP_EXIT) return 0;
+        if (__atomic_add_fetch(&sig_cap_exit, 1, __ATOMIC_RELAXED) > BW_SIG_CAP_EXIT) goto out;
     } else if (type == 31) {
-        if (__atomic_add_fetch(&clone_cap_thread, 1, __ATOMIC_RELAXED) > BW_CLONE_CAP_THR) return 0;
+        if (__atomic_add_fetch(&clone_cap_thread, 1, __ATOMIC_RELAXED) > BW_CLONE_CAP_THR) goto out;
     }
     __atomic_add_fetch(&fuse_events, 1, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&active_put, 1, __ATOMIC_ACQ_REL);
 
     bw_u32_t pid = (bw_u32_t)bw_hook_getpid();
     bw_u32_t hval = bw_hash_data(data, len == 0 ? BW_PAYLOAD : len, len == 0);
-    int ok = 0;
 
     for (int i = 0; i < BW_DEDUP_SLOTS; i++) {
         struct bw_dedup *dd = &h->dedup[i];
@@ -382,7 +387,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
 
     {
         bw_ulong_t w = bw_reserve(h);
-        if (w == (bw_ulong_t)-1) { bw_account_drop(type, 0); goto done; }
+        if (w == (bw_ulong_t)-1) { bw_account_drop(type, 0); goto out; }
         bw_dedup_invalidate(h, (bw_u32_t)(w & (g_per_cpu - 1)));
         struct bw_evt ev;
         ev.ts = bw_hook_now();
@@ -411,16 +416,20 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         ok = 1;
     }
 done:
-    __atomic_sub_fetch(&active_put, 1, __ATOMIC_RELEASE);
     if (ok && bw_should_freeze(type, data, len, uid))
         __atomic_store_n(&frozen, 1, __ATOMIC_RELEASE);
+out:
+    __atomic_sub_fetch(&active_put, 1, __ATOMIC_RELEASE);
     return ok;
 }
 
 /* Seq-ordered merge drain. peek=1 uses local cursors and never advances tail. */
 bw_ulong_t bw_ring_drain(char *ubuf, bw_ulong_t count, int peek, bw_ulong_t *drops_out) {
-    if (__atomic_load_n(&ring_off, __ATOMIC_ACQUIRE)) return 0;
-    __atomic_add_fetch(&active_drain, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&active_drain, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_slots) {
+        __atomic_sub_fetch(&active_drain, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
     bw_ulong_t max = count / BW_EVT_SZ;
     if (max > BW_MAX_DRAIN_EVT) max = BW_MAX_DRAIN_EVT;
     bw_ulong_t cur[BW_MAX_CPUS];
@@ -470,12 +479,16 @@ bw_ulong_t bw_ring_drain(char *ubuf, bw_ulong_t count, int peek, bw_ulong_t *dro
 bw_u32_t bw_ring_seq(void) { return __atomic_load_n(&evt_seq, __ATOMIC_RELAXED); }
 bw_ulong_t bw_ring_head_total(void) {
     bw_ulong_t n = 0;
-    for (bw_u32_t c = 0; c < g_nr_cpus; c++) n += __atomic_load_n(&g_hdr[c].head, __ATOMIC_RELAXED);
+    struct bw_ring_hdr *h = g_hdr;
+    if (!h) return 0;
+    for (bw_u32_t c = 0; c < g_nr_cpus; c++) n += __atomic_load_n(&h[c].head, __ATOMIC_RELAXED);
     return n;
 }
 bw_ulong_t bw_ring_drops_total(void) {
     bw_ulong_t d = 0;
-    for (bw_u32_t c = 0; c < g_nr_cpus; c++) d += __atomic_load_n(&g_hdr[c].drops, __ATOMIC_RELAXED);
+    struct bw_ring_hdr *h = g_hdr;
+    if (!h) return 0;
+    for (bw_u32_t c = 0; c < g_nr_cpus; c++) d += __atomic_load_n(&h[c].drops, __ATOMIC_RELAXED);
     return d;
 }
 bw_u32_t bw_fuse_commit(void) { return __atomic_load_n(&fuse_commit, __ATOMIC_RELAXED); }

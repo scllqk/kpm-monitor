@@ -1,0 +1,39 @@
+{
+  "bin": "kpmmon_20261230_185012_365815.bin",
+  "bin_bytes": 131072,
+  "bin_events": 1024,
+  "cntfrq": 19200000,
+  "created": "2026-12-30T10:50:12.991961+00:00",
+  "ctl0_params": {
+    "cntfrq": "19200000",
+    "comm": "1920",
+    "cpus": "8",
+    "drops": "0",
+    "freeze_on_kill": "0",
+    "frozen": "0",
+    "gen": "2",
+    "head": "0",
+    "per_cpu": "1024",
+    "seq": "0",
+    "stage": "0xf",
+    "stop": "none",
+    "target": "silent"
+  },
+  "kpm_version": "6.0.9",
+  "maps_path": null,
+  "schema": "kpmmon-meta-v1",
+  "status_lines": [
+    "[  832.679649] (1)[15725:kpatch][KPMMON] SELFTEST uid=1 pid=1 c2u=1 nf=1 regs=1 comm=1920 cpus=8 per_cpu=1024 cntfrq=19200000 stage=0xf",
+    "[  842.663820] (6)[15904:kpatch][KPMMON] status seq=0 head=0 drops=0 target=silent comm=1920 cpus=8 per_cpu=1024 cntfrq=19200000 gen=2 stage=0xf freeze_on_kill=0 frozen=0 stop=none",
+    "[  842.663824] (6)[15904:kpatch][KPMMON] fuse tripped=0 commit=0/1000000 raw=0/4000000 fusedrop=0 prio_drop=0 drop_cls=0/0/0/0/0/0/0 diag openat=49664 copyfail=0 magic=1 fdreg=48786 evict=0 readhit=0 pread=512/256 cap_caller=0 cap_pathret=0 cap_stack=0",
+    "[  842.663835] (6)[15904:kpatch][KPMMON] sr active=0 total=0 top_pid=0 top_fd=0 top_n=0 (真实短读次数,未压缩)",
+    "[  849.682784] (6)[15945:kpatch][KPMMON] ring cleared",
+    "[  849.795252] (1)[15949:kpatch][KPMMON] ARM uid=10167 commit_budget=1000000 raw_cap=4000000",
+    "[  849.932841] (2)[15953:kpatch][KPMMON] mark=v609_test",
+    "[  854.883139] (5)[16079:kpatch][KPMMON] status seq=1025 head=1025 drops=0 target=uid comm=1920 cpus=8 per_cpu=1024 cntfrq=19200000 gen=3 stage=0xf freeze_on_kill=0 frozen=0 stop=none",
+    "[  854.883143] (5)[16079:kpatch][KPMMON] fuse tripped=0 commit=1025/1000000 raw=1767/4000000 fusedrop=727 prio_drop=111 drop_cls=26/18/101/29/50/152/351 diag openat=64910 copyfail=0 magic=2 fdreg=63471 evict=2 readhit=33 pread=512/256 cap_caller=361 cap_pathret=294 cap_stack=360",
+    "[  854.883153] (5)[16079:kpatch][KPMMON] sr active=8 total=85 top_pid=16004 top_fd=100 top_n=45 (真实短读次数,未压缩)"
+  ],
+  "t0_epoch": null,
+  "ts_unit": "cntvct"
+}
