@@ -1632,8 +1632,8 @@ void bbw_install(void) {
     /* v6.0.16: 读 sys_call_table 与 ni_syscall，精确区分「本内核没实现该 syscall」
      * 与「模块解析/hook 失败」；对指向 ni_syscall 的表项不安装 hook，日志给实因。 */
     void **sct = regs_mode ? (void **)kallsyms_lookup_name("sys_call_table") : 0;
-    void *ni_addr = kallsyms_lookup_name("__arm64_sys_ni_syscall");
-    if (!ni_addr) ni_addr = kallsyms_lookup_name("sys_ni_syscall");
+    void *ni_addr = (void *)kallsyms_lookup_name("__arm64_sys_ni_syscall");
+    if (!ni_addr) ni_addr = (void *)kallsyms_lookup_name("sys_ni_syscall");
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (sct && ni_addr && ents[i].nr >= 0 && ents[i].nr < 512 &&
             sct[ents[i].nr] == ni_addr) {
