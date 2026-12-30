@@ -114,8 +114,9 @@ void bw_ring_init(void) {
     g_vzalloc_p = (void *(*)(unsigned long))resolve_vzalloc();
     g_vfree_p = (void (*)(const void *))kallsyms_lookup_name("vfree");
 
-    /* v6.0.2: 8192 slots/CPU (8 CPUs -> 65536 events ~= 8.9MB vzalloc),
-     * eliminates hot-CPU drop-new under sustained flood; halve on alloc failure. */
+    /* v6.0.4: 1024 slots/CPU (8 CPUs -> 8192 events ~= 1.1MB vzalloc).
+     * 8192/CPU (8.9MB) crashed OnePlus 8T / KP on unload (v6.0.2 panic);
+     * keep proven-stable budget and drop-new under sustained flood. */
     bw_u32_t p2 = BW_PER_CPU_DEFAULT;
     g_per_cpu = p2;
 

@@ -1511,7 +1511,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     nofault_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.3-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.4-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1572,7 +1572,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.3 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1605,7 +1605,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.3-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.4-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1620,7 +1620,7 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.3 exit seq=%u head=%lu drops=%lu",
+    pr_info("[KPMMON] v6.0.4 exit seq=%u head=%lu drops=%lu",
             bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
     bw_ring_shutdown();
 }
