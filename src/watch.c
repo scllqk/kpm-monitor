@@ -223,6 +223,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 }
 
 /* ---------- fd -> 路径表（pid+fd 哈希） ---------- */
+static ulong_t dbg_fd_evict = 0;   /* F3: fd 表满淘汰计数（status 输出） */
 #define FD_TABLE_N 4096   /* v6.0 F3: 从 1024 扩容，配合 32 条分桶锁 */
 #define FD_PATH_LEN 64
 struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
@@ -442,7 +443,7 @@ static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
 static ulong_t dbg_pread_sample = 0;
 static ulong_t dbg_pread_param = 0;
 static ulong_t dbg_newhook_cap = 0;
-static ulong_t dbg_caller_cap = 0, dbg_pathret_cap = 0, dbg_fd_evict = 0;
+static ulong_t dbg_caller_cap = 0, dbg_pathret_cap = 0;
 #define BW_CALLER_CAP   512u     /* CALLER 扩面后独立 cap */
 #define BW_PATHRET_CAP  2048u    /* openat 失败 PATH_RET 独立 cap */
 
