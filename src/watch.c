@@ -739,6 +739,12 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
             }
         }
     }
+    if (mode == 1 && n == 0 && dbg_stack_cap < 8) {
+        ulong_t w[8];
+        long rc = nofault_read_p(w, (const void *)sp, 64);
+        pr_info("[KPMMON] dbg-sp pid=%u pc=0x%lx sp=0x%lx rc=%ld w0=0x%lx w1=0x%lx w2=0x%lx w3=0x%lx w4=0x%lx w5=0x%lx w6=0x%lx w7=0x%lx",
+                pid, pc, sp, rc, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
     d[80] = (char)n;    /* frame count (<=7) */
     d[81] = (char)mode; /* 0=fp-chain, 1=sp-scan fallback */
     dbg_stack_cap++;
