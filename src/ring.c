@@ -296,6 +296,28 @@ static bw_ulong_t bw_reserve(struct bw_ring_hdr *h) {
     return slot;
 }
 
+/* v6.0.15: seq 与 per-CPU 槽位必须按同一顺序分配。否则同核两个可抢占写者
+ * 各自「先抢槽后取 seq」会交错（槽0 拿 seq5、槽1 拿 seq4），drain 按槽顺序
+ * 读出来就是 5,4 倒序。这里屏蔽本核 IRQ 把「取 seq + 预留槽」做成极小临界区，
+ * 保证同核槽序 == seq 序；跨核仍由 drain 按 seq 归并。 */
+static inline bw_ulong_t daif_save(void) {
+    bw_ulong_t f;
+    asm volatile("mrs %0, daif" : "=r"(f) :: "memory");
+    asm volatile("msr daifset, #2" ::: "memory");
+    return f;
+}
+static inline void daif_restore(bw_ulong_t f) {
+    asm volatile("msr daif, %0" :: "r"(f) : "memory");
+}
+static bw_ulong_t bw_reserve_seq(struct bw_ring_hdr *h, bw_u32_t *seq_out) {
+    bw_ulong_t f = daif_save();
+    bw_u32_t seq = __atomic_add_fetch(&evt_seq, 1, __ATOMIC_RELAXED);
+    bw_ulong_t w = bw_reserve(h);
+    daif_restore(f);
+    *seq_out = seq;
+    return w;
+}
+
 static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
     struct bw_slot *s = &g_slots[cpu * g_per_cpu + (w & (g_per_cpu - 1))];
     bw_copy_evt(&s->ev, ev);
@@ -384,12 +406,13 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         if (s->ev.seq != dd->seq || s->ev.type != type) { dd->hash = 0; continue; }
         bw_u16_t n = ++s->ev.n;
         if ((n & 127) == 0) {
-            bw_ulong_t w = bw_reserve(h);
+            bw_u32_t nseq = 0;
+            bw_ulong_t w = bw_reserve_seq(h, &nseq);
             if (w != (bw_ulong_t)-1) {
                 struct bw_evt ev;
                 bw_copy_evt(&ev, &s->ev);
                 bw_dedup_invalidate(h, (bw_u32_t)(w & (g_per_cpu - 1)));
-                ev.seq = __atomic_add_fetch(&evt_seq, 1, __ATOMIC_RELAXED);
+                ev.seq = nseq;
                 ev.n = bw_hook_disp_n(type, data, len, n, pid);
                 bw_publish(cpu, w, &ev);
                 __atomic_add_fetch(&fuse_commit, 1, __ATOMIC_RELAXED);
@@ -400,14 +423,15 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     }
 
     {
-        bw_ulong_t w = bw_reserve(h);
+        bw_u32_t nseq = 0;
+        bw_ulong_t w = bw_reserve_seq(h, &nseq);
         if (w == (bw_ulong_t)-1) { bw_account_drop(type, 0); goto out; }
         bw_dedup_invalidate(h, (bw_u32_t)(w & (g_per_cpu - 1)));
         struct bw_evt ev;
         ev.ts = bw_hook_now();
         ev.uid = uid;
         ev.pid = pid;
-        ev.seq = __atomic_add_fetch(&evt_seq, 1, __ATOMIC_RELAXED);
+        ev.seq = nseq;
         ev.type = type;
         ev.n = 1;
         for (int i = 0; i < BW_PAYLOAD; i++) ev.data[i] = 0;
