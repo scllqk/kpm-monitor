@@ -22,7 +22,7 @@
 #include <bw_filter.h>
 
 #define BW_MAX_DRAIN_EVT 4096u      /* bounded batch (Perfetto cpu_reader.cc max_pages) */
-#define BW_HIGH_WATER_DIV 4u        /* > 3/4 full -> priority admission */
+#define BW_HIGH_WATER_DIV 10u       /* v6.0.16: > 9/10 full -> priority admission */
 
 struct bw_dedup {
     bw_u16_t type;
@@ -115,9 +115,9 @@ void bw_ring_init(void) {
     g_vzalloc_p = (void *(*)(unsigned long))resolve_vzalloc();
     g_vfree_p = (void (*)(const void *))kallsyms_lookup_name("vfree");
 
-    /* v6.0.4: 1024 slots/CPU (8 CPUs -> 8192 events ~= 1.1MB vzalloc).
-     * 8192/CPU (8.9MB) crashed OnePlus 8T / KP on unload (v6.0.2 panic);
-     * keep proven-stable budget and drop-new under sustained flood. */
+    /* v6.0.16: 2048 slots/CPU (8 CPUs -> 16384 events ~= 2.2MB vzalloc).
+     * 8192/CPU (8.9MB) 曾崩溃（真因后续证明是 usercopy 参数序，但仍保守保持
+     * <=2048/CPU；drop-new 兜底不变，不因容量上升破坏不卡死约束）。 */
     bw_u32_t p2 = BW_PER_CPU_DEFAULT;
     g_per_cpu = p2;
 
@@ -269,6 +269,11 @@ static int bw_event_class(bw_u16_t type) {
     if (type == 40 || type == 41) return 2;     /* caller / stack */
     if (type == 30) return 3;                   /* PATH_RET */
     if (type == 1 || type == 2 || type == 3 || type == 4 || type == 22) return 4;
+    /* v6.0.16: 反调试/网络关键事件升为高水位优先类，避免仅因 ring 占用超过
+     * 高水位而被主动丢弃；满槽(used>=g_per_cpu)仍按 drop-new 兜底防卡死。 */
+    if (type == 5 || type == 6 || type == 8 || type == 19 || type == 20 ||
+        type == 32 || type == 33 || type == 37 || type == 38 || type == 39 ||
+        type == 43 || type == 44) return 4;
     if (type >= 25 && type <= 29) return 5;     /* samples */
     return 6;                                   /* low-value noise */
 }
@@ -366,7 +371,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     struct bw_ring_hdr *h = &g_hdr[cpu];
     bw_ulong_t used = __atomic_load_n(&h->head, __ATOMIC_RELAXED) -
                       __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
-    if (used >= g_per_cpu || (used > (g_per_cpu * 3u) / BW_HIGH_WATER_DIV &&
+    if (used >= g_per_cpu || (used > (g_per_cpu * 9u) / BW_HIGH_WATER_DIV &&
                               !bw_is_priority(type))) {
         bw_account_drop(type, used < g_per_cpu);
         goto out;

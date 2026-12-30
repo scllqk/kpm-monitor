@@ -23,8 +23,8 @@ typedef unsigned char  bw_u8_t;
 #define BW_TOTAL_EVT    8192u       /* fixed total event budget */
 #define BW_MAX_CPUS     32u
 #define BW_MIN_PER_CPU  256u
-#define BW_MAX_PER_CPU  1024u
-#define BW_PER_CPU_DEFAULT 1024u  /* 8T/4.19 实测：8192/CPU(8.9MB vzalloc) 卸载触发 KP panic */
+#define BW_MAX_PER_CPU  2048u
+#define BW_PER_CPU_DEFAULT 2048u  /* v6.0.16: 8T 8 CPU 约 2.2MB vzalloc；保留 drop-new 兜底 */
 #define BW_DEDUP_SLOTS  64
 
 #define BW_ARM_MAX_COMMIT 1000000u

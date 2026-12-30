@@ -4,7 +4,7 @@ import os, sys, re, time, shlex, subprocess, tempfile
 
 SERIAL = os.environ.get("SERIAL", "")
 KP = os.environ.get("KPATCH", "/data/adb/modules/KPatch-Next/bin/kpatch")
-VER = "6.0.15"
+VER = "6.0.16"
 KPM = os.environ.get("KPM_PATH", "/data/local/tmp/kpm-monitor.kpm")
 DUMP = "/data/local/tmp/.kpmmondump"
 PEEK = "/data/local/tmp/.kpmmonpeek"
@@ -109,18 +109,18 @@ def main():
     opt_line = [l for l in lines.splitlines() if "skip optional sys_openat2" in l]
     check("T1.1 load rc=0", rc == 0, f"rc={rc} err={err.strip()[:80]}")
     check("T1.2 ABI init line",
-          bool(init_line) and f"v{VER} init uid=1 pid=1 c2u=1(arch) sfu=1 nf=1 regs=1 comm=1920 arm64sys=2 cpus=8 per_cpu=1024 cntfrq=19200000" in init_line[-1],
+          bool(init_line) and f"v{VER} init uid=1 pid=1 c2u=1(arch) sfu=1 nf=1 regs=1 comm=1920 arm64sys=2 cpus=8 per_cpu=2048 cntfrq=19200000" in init_line[-1],
           init_line[-1][-170:] if init_line else "missing")
     check("T1.3 30/30 hooks installed", bool(sum_line) and "found=30 miss=0 installed=30" in sum_line[-1] and bool(opt_line),
           sum_line[-1][-90:] if sum_line else "missing")
     st = newest_status()
-    check("T1.4 status cmd ok", "target=silent" in st and "cpus=8 per_cpu=1024 cntfrq=19200000" in st, st[:170])
+    check("T1.4 status cmd ok", "target=silent" in st and "cpus=8 per_cpu=2048 cntfrq=19200000" in st, st[:170])
 
     # ---------------- T2 selftest ----------------
     st = ctl("selftest"); time.sleep(0.2)
     sl = [l for l in dmesg_kpmmon(60).splitlines() if "SELFTEST " in l]
     sl = sl[-1] if sl else ""
-    check("T2 selftest fields", st == "ok" and "SELFTEST uid=1 pid=1 c2u=1 nf=1 regs=1 comm=1920 cpus=8 per_cpu=1024 cntfrq=19200000 stage=0xf" in sl, sl[:200])
+    check("T2 selftest fields", st == "ok" and "SELFTEST uid=1 pid=1 c2u=1 nf=1 regs=1 comm=1920 cpus=8 per_cpu=2048 cntfrq=19200000 stage=0xf" in sl, sl[:200])
 
     oops_before = len(re.findall(r"Oops|usercopy", dmesg_all()))
 
@@ -170,6 +170,13 @@ def main():
     check("T5A.04 READ/CLOSE", "READ" in tt and "CLOSE" in tt, f"READ={len(tt.get('READ',[]))} CLOSE={len(tt.get('CLOSE',[]))}")
     check("T5A.05 CALLER+STACK frames", "CALLER" in tt and any(x > 0 for x in fr), f"CALLER={len(tt.get('CALLER',[]))} STACK={len(tt.get('STACK',[]))} maxframes={max(fr or [0])}")
     check("T5A.06 MAPS_SAMPLE", "MAPS_SAMPLE" in tt, len(tt.get("MAPS_SAMPLE", [])))
+
+    fuse, _, _ = su("dmesg | grep -F '[KPMMON] fuse' | tail -1")
+    mskip = re.search(r"prctl_skip=(\d+)", fuse)
+    vma = [e for e in ev5a if e.typ == 37 and len(e.raw) >= 4
+           and int.from_bytes(e.raw[0:4], "little", signed=True) == 0x53564d41]
+    check("T5A.12 PR_SET_VMA noise filtered", len(vma) == 0 and bool(mskip) and int(mskip.group(1)) > 0,
+          f"vma={len(vma)} prctl_skip={mskip.group(1) if mskip else 'NA'}")
 
     # ---------------- T5A2 proc read ----------------
     clear_state()
@@ -405,6 +412,25 @@ def main():
     oops_mid = len(re.findall(r"Oops|usercopy", dmesg_all()))
     check("T12B multicore flood stable", len(evm) > 0 and len(evm) <= 8192 and all(seqm[i] < seqm[i+1] for i in range(len(seqm)-1)) and oops_mid <= oops_before,
           f"events={len(evm)} drops={dropsm} oops={oops_mid}")
+
+    # ---------------- T12C high-water priority admission ----------------
+    clear_state()
+    procs = []
+    for k, mask in enumerate([1, 2, 4, 8]):
+        cmd = (f"su 10167 sh -c \"taskset {mask} sh -c 'i=0; while [ $i -lt 200 ]; "
+               f"do cat /proc/self/pri_{k}_$i 2>/dev/null; i=$((i+1)); done'\"")
+        procs.append(subprocess.Popen(["adb"] + (["-s", SERIAL] if SERIAL else []) + ["shell", cmd],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    time.sleep(0.1)
+    su_exec(f"{PROBE} sendto")
+    for p in procs: p.wait(timeout=180)
+    time.sleep(0.3)
+    p12c, _ = dump_disk("T12_priority.bin"); ev12c, _ = events_of(p12c)
+    crit = [e for e in ev12c if e.typ in (6, 20)]
+    su(f"{KP} kpm ctl0 kpm-monitor status"); time.sleep(0.1)
+    st12c, _, _ = su(f"dmesg | grep -F '[KPMMON] status' | tail -1")
+    check("T12C SOCKET/SENDTO survive high-water", len(crit) > 0,
+          f"critical={len(crit)} events={len(ev12c)} status={st12c.strip()[-120:]}")
 
     # ---------------- T13 real app ----------------
     clear_state()

@@ -1262,11 +1262,38 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
 /* prctl(int option, unsigned long arg2, arg3, arg4, arg5) — 5 参
  * 只记 option@0 + arg2@8 + arg3@16（PR_SET_DUMPABLE 的 0/1、PR_SET_SECCOMP 的 mode
  * 都在 arg2；PR_SET_NAME 的 name 是用户指针，只记指针值不读内容）。 */
+static ulong_t dbg_prctl_noise = 0;
+
+/* v6.0.16: bionic 每次进程启动发 ~150 次 PR_SET_VMA(0x53564d41) 给匿名映射
+ * 打名字，属纯内存管理噪声，与反调试无关；只保留反调试/注入相关 option，
+ * 从源头消除 ring 与 cap 洪水（配合 2048 槽 + 高水位优先 admitted）。 */
+static int bw_prctl_interesting(int opt) {
+    switch (opt) {
+    case 1: case 2:             /* PR_SET/GET_PDEATHSIG */
+    case 3: case 4:             /* PR_GET/SET_DUMPABLE */
+    case 15: case 16:           /* PR_SET/GET_NAME */
+    case 21: case 22:           /* PR_GET/SET_SECCOMP */
+    case 35:                    /* PR_SET_MM */
+    case 38: case 39:           /* PR_SET/GET_NO_NEW_PRIVS */
+    case 40:                    /* PR_GET_TID_ADDRESS */
+    case 55: case 56:           /* PR_SET/GET_TAGGED_ADDR_CTRL */
+    case 0x59616d61:            /* PR_SET_PTRACER */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static void on_prctl(hook_fargs5_t *a, void *ud) {
     (void)ud;
+    int opt = (int)sysarg(a, 0);
+    if (!bw_prctl_interesting(opt)) {
+        __atomic_add_fetch(&dbg_prctl_noise, 1, __ATOMIC_RELAXED);
+        return;
+    }
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)sysarg(a, 0);              /* option */
+    *(int *)&d[0] = opt;                            /* option */
     *(ulong_t *)&d[8] = sysarg(a, 1);               /* arg2 */
     *(ulong_t *)&d[16] = sysarg(a, 2);              /* arg3 */
     emit(BW_PRCTL, d, 24);
@@ -1467,6 +1494,7 @@ static void ring_clear(void) {
     bw_ring_reset();     /* per-CPU ring/dedup/seq + fuse/freeze/stop_reason 全部归零 */
     dbg_readsample = 0;
     dbg_pread_sample = 0;
+    __atomic_store_n(&dbg_prctl_noise, 0, __ATOMIC_RELAXED);
     dbg_pread_param = 0;
     dbg_caller_cap = 0;
     dbg_pathret_cap = 0;
@@ -1528,7 +1556,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.15-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.16-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1541,14 +1569,15 @@ do_status:
                 comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
                 bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
                 bw_frozen(), bw_stop_reason());
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u",
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
                 bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
                 bw_drop_class(4), bw_drop_class(5), bw_drop_class(6),
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_fd_evict,
                 dbg_readhit, dbg_pread_param, dbg_pread_sample,
-                bw_cap_caller(), bw_cap_pathret(), bw_cap_stack());
+                bw_cap_caller(), bw_cap_pathret(), bw_cap_stack(),
+                __atomic_load_n(&dbg_prctl_noise, __ATOMIC_RELAXED));
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;
@@ -1594,13 +1623,24 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.15 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.16 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
             bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq());
 
+    /* v6.0.16: 读 sys_call_table 与 ni_syscall，精确区分「本内核没实现该 syscall」
+     * 与「模块解析/hook 失败」；对指向 ni_syscall 的表项不安装 hook，日志给实因。 */
+    void **sct = regs_mode ? (void **)kallsyms_lookup_name("sys_call_table") : 0;
+    void *ni_addr = kallsyms_lookup_name("__arm64_sys_ni_syscall");
+    if (!ni_addr) ni_addr = kallsyms_lookup_name("sys_ni_syscall");
     for (unsigned int i = 0; i < ENT_N; i++) {
+        if (sct && ni_addr && ents[i].nr >= 0 && ents[i].nr < 512 &&
+            sct[ents[i].nr] == ni_addr) {
+            pr_info("[KPMMON] skip unsupported %s nr=%d (sys_ni_syscall, kernel config)",
+                    ents[i].sym, ents[i].nr);
+            continue;
+        }
         ents[i].addr = resolve_sys(ents[i].sym);
         if (!ents[i].addr) {
             if (ents[i].optional) {
@@ -1625,7 +1665,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.15-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.16-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1645,5 +1685,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.15 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v6.0.16 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }
