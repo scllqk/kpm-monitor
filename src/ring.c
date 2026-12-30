@@ -454,6 +454,7 @@ bw_ulong_t bw_ring_drain(char *ubuf, bw_ulong_t count, int peek, bw_ulong_t *dro
         int best = -1;
         bw_u32_t best_seq = 0;
         struct bw_evt best_ev;
+        int blocked = 0;
         for (bw_u32_t c = 0; c < g_nr_cpus; c++) {
             bw_ulong_t w = __atomic_load_n(&g_hdr[c].head, __ATOMIC_ACQUIRE);
             bw_ulong_t t = __atomic_load_n(&g_hdr[c].tail, __ATOMIC_ACQUIRE);
@@ -461,13 +462,26 @@ bw_ulong_t bw_ring_drain(char *ubuf, bw_ulong_t count, int peek, bw_ulong_t *dro
             if (cur[c] >= w || cur[c] - t >= g_per_cpu) continue;
             struct bw_slot *s = &g_slots[c * g_per_cpu + (cur[c] & (g_per_cpu - 1))];
             bw_u32_t committed = __atomic_load_n(&s->committed, __ATOMIC_ACQUIRE);
-            if (!committed || committed != s->ev.seq) continue;  /* writer still filling */
+            if (!committed || committed != s->ev.seq) {
+                /* v6.0.14: 写者可能正在填充该槽。此前直接 continue 会越过这个
+                 * 更旧 seq 的未提交槽、先吐出别的 CPU 的新 seq，多核并发下
+                 * 产生 seq 乱序（实测 4 进程洪泛出现 180/179 这类倒序）。
+                 * 有界让出等提交；仍不提交则本轮停止，保持 drain 输出严格有序。 */
+                int tries = 0;
+                while (tries < 2000) {
+                    asm volatile("yield" ::: "memory");
+                    committed = __atomic_load_n(&s->committed, __ATOMIC_ACQUIRE);
+                    if (committed && committed == s->ev.seq) break;
+                    tries++;
+                }
+                if (!committed || committed != s->ev.seq) { blocked = 1; continue; }
+            }
             if (best < 0 || (bw_u32_t)(s->ev.seq - best_seq) < 0x80000000u) {
                 best = (int)c; best_seq = s->ev.seq;
                 bw_copy_evt(&best_ev, &s->ev);
             }
         }
-        if (best < 0) break;
+        if (blocked || best < 0) break;
         if (bw_hook_copy_to_user(ubuf + written * BW_EVT_SZ, &best_ev, BW_EVT_SZ) != 0)
             break;
         cur[best]++;
