@@ -12,7 +12,7 @@
  * 历史版本见 CHANGELOG.md。事件结构（128B 定长，小端）：
  *   u64 ts | u32 uid | u32 pid | u32 seq | u16 type | u16 n
  *   char comm[16] | char data[88]
- */
+ *
  *
  * v5.7.1 (2026-12-02): 4.4 内核适配——BW_CALLER / KILL_SITE 在 4.4 改走
  *   _task_pt_reg(current)（sys_* 直参无 pt_regs 槽），4.19 仍走 fargs->arg0；
