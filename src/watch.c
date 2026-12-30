@@ -444,8 +444,7 @@ static ulong_t dbg_pread_sample = 0;
 static ulong_t dbg_pread_param = 0;
 static ulong_t dbg_newhook_cap = 0;
 static ulong_t dbg_caller_cap = 0, dbg_pathret_cap = 0;
-#define BW_CALLER_CAP   512u     /* CALLER 扩面后独立 cap */
-#define BW_PATHRET_CAP  2048u    /* openat 失败 PATH_RET 独立 cap */
+/* CALLER/STACK/PATH_RET caps now enforced in ring.c after uid+filter (R8) */
 
 long bw_hook_getuid(void) { return getuid_p ? getuid_p() : 0; }
 long bw_hook_getpid(void) { return getpid_p ? getpid_p() : 0; }
@@ -686,10 +685,9 @@ static ulong_t pt_regs_44(int nr) {
 
 /* F1: bounded user FP-chain unwind (Mystic ptrace.h: fp=x29@0xE8, lr=x30@0xF0).
  * read outside any lock via nofault; <=8 frames; strict user-range + monotonic check. */
-#define BW_STACK_CAP 256u
 static ulong_t dbg_stack_cap = 0;
 static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, u32_t pid) {
-    if (dbg_stack_cap >= BW_STACK_CAP || !nofault_read_p) return;
+    if (!nofault_read_p) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)tag;
@@ -713,7 +711,7 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, u32_t p
 }
 
 static void caller_evt(int tag, const char *path, void *f, int nr) {
-    if (dbg_caller_cap >= BW_CALLER_CAP) return;
+    /* cap enforced in ring.c (R8) */
     ulong_t regs;
     if (regs_mode) {
         regs = ((hook_fargs8_t *)f)->arg0;
@@ -768,7 +766,7 @@ static void on_openat_after(hook_fargs4_t *a, void *ud) {
     if (fd < 0) {
         /* v6.0: 失败的 interesting openat 记 PATH_RET（ret=-2 ENOENT / -13 EACCES），
          * 与 faccessat/statx 的命中判定拼成完整检测面清单；独立 cap 防洪水。 */
-        if (path[0] && path_interesting(path) && dbg_pathret_cap < BW_PATHRET_CAP) {
+        if (path[0] && path_interesting(path)) {
             char d[PAYLOAD];
             for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
             *(int *)&d[0] = BW_OPENAT;
@@ -1477,7 +1475,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     nofault_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.0-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.1-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1490,14 +1488,14 @@ do_status:
                 comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
                 bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
                 bw_frozen(), bw_stop_reason());
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu caller=%lu pathret=%lu stack=%lu",
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
                 bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
                 bw_drop_class(4), bw_drop_class(5), bw_drop_class(6),
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_fd_evict,
                 dbg_readhit, dbg_pread_param, dbg_pread_sample,
-                dbg_caller_cap, dbg_pathret_cap, dbg_stack_cap);
+                bw_cap_caller(), bw_cap_pathret(), bw_cap_stack());
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;
@@ -1538,7 +1536,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1565,7 +1563,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.0-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.1-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1580,7 +1578,7 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.0 exit seq=%u head=%lu drops=%lu",
+    pr_info("[KPMMON] v6.0.1 exit seq=%u head=%lu drops=%lu",
             bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
     bw_ring_shutdown();
 }

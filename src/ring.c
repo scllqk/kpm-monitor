@@ -59,6 +59,10 @@ static volatile bw_u32_t evt_seq = 0;
 static volatile bw_u32_t fuse_commit = 0;
 static volatile bw_u32_t fuse_events = 0;
 static volatile int fuse_tripped = 0;
+#define BW_CALLER_CAP    512u
+#define BW_STACK_CAP     256u
+#define BW_PATHRET_CAP   2048u
+static volatile bw_u32_t cap_caller = 0, cap_stack = 0, cap_pathret = 0;
 static volatile bw_ulong_t fuse_drop = 0;
 static volatile bw_u32_t sig_cap_kill = 0, sig_cap_exit = 0, clone_cap_thread = 0;
 static volatile bw_ulong_t prio_drop = 0;
@@ -223,6 +227,9 @@ void bw_fuse_reset(void) {
     __atomic_store_n(&sig_cap_kill, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&sig_cap_exit, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&clone_cap_thread, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&cap_caller, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&cap_stack, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&cap_pathret, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&prio_drop, 0, __ATOMIC_RELAXED);
     for (int i = 0; i < BW_DROP_CLASSES; i++)
         __atomic_store_n(&drop_class[i], 0, __ATOMIC_RELAXED);
@@ -290,15 +297,28 @@ static void bw_dedup_invalidate(struct bw_ring_hdr *h, bw_u32_t slot) {
         if (h->dedup[i].hash && h->dedup[i].slot == slot) h->dedup[i].hash = 0;
 }
 
-static int bw_should_freeze(bw_u16_t type) {
+/* R9: freeze only on lethal signals or armed-uid exit; vendor RT signals (e.g. sig=32)
+ * and unrelated system exits must not lock the ring forever. */
+static int bw_should_freeze(bw_u16_t type, const char *data, int len, bw_u32_t uid) {
     if (!bw_freeze_on_kill()) return 0;
-    if (type >= 9 && type <= 14) { stop_reason = "kill"; return 1; }
-    if (type == 12 || type == 18) { stop_reason = "exit"; return 1; }
+    if (type >= 9 && type <= 14) {
+        int sig = 0;
+        if (data && len >= 12)
+            for (int z = 0; z < 4; z++) ((char *)&sig)[z] = data[8 + z];
+        if (sig == 9 || sig == 6 || sig == 11 || sig == 15 || sig == 5 || sig == 8) {
+            stop_reason = "kill"; return 1;
+        }
+        return 0;
+    }
+    if (type == 12 || type == 18) {
+        bw_u32_t tu = bw_filter_uid();
+        if (tu == 0 || tu == uid) { stop_reason = "exit"; return 1; }
+    }
     return 0;
 }
 
 int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
-    if (!bw_fuse_ok()) { __atomic_add_fetch(&fuse_drop, 1, __ATOMIC_RELAXED); return 0; }
+    if (!bw_fuse_ok()) return 0;
     if (!(bw_stage_mask() & stage)) return 0;
     bw_u32_t uid = (bw_u32_t)bw_hook_getuid();
     if (!bw_hook_uid_wanted(uid, type)) return 0;
@@ -312,6 +332,15 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
                               !bw_is_priority(type))) {
         bw_account_drop(type, used < g_per_cpu);
         return 0;
+    }
+    /* R8: caller/stack/pathret caps enforced AFTER uid + dynamic filter so
+     * non-target process activity never starves target-side call-chain evidence. */
+    if (type == 40) {
+        if (__atomic_add_fetch(&cap_caller, 1, __ATOMIC_RELAXED) > BW_CALLER_CAP) return 0;
+    } else if (type == 41) {
+        if (__atomic_add_fetch(&cap_stack, 1, __ATOMIC_RELAXED) > BW_STACK_CAP) return 0;
+    } else if (type == 30) {
+        if (__atomic_add_fetch(&cap_pathret, 1, __ATOMIC_RELAXED) > BW_PATHRET_CAP) return 0;
     }
     /* caps AFTER all filters so rejected signals never consume "who killed" budget */
     if (type >= 9 && type <= 14) {
@@ -383,7 +412,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     }
 done:
     __atomic_sub_fetch(&active_put, 1, __ATOMIC_RELEASE);
-    if (ok && bw_should_freeze(type))
+    if (ok && bw_should_freeze(type, data, len, uid))
         __atomic_store_n(&frozen, 1, __ATOMIC_RELEASE);
     return ok;
 }
@@ -454,6 +483,9 @@ bw_u32_t bw_fuse_events(void) { return __atomic_load_n(&fuse_events, __ATOMIC_RE
 int bw_fuse_tripped(void)     { return __atomic_load_n(&fuse_tripped, __ATOMIC_ACQUIRE); }
 bw_ulong_t bw_fuse_drop(void) { return __atomic_load_n(&fuse_drop, __ATOMIC_RELAXED); }
 bw_ulong_t bw_prio_drop(void) { return __atomic_load_n(&prio_drop, __ATOMIC_RELAXED); }
+bw_u32_t bw_cap_caller(void)  { return __atomic_load_n(&cap_caller, __ATOMIC_RELAXED); }
+bw_u32_t bw_cap_stack(void)   { return __atomic_load_n(&cap_stack, __ATOMIC_RELAXED); }
+bw_u32_t bw_cap_pathret(void) { return __atomic_load_n(&cap_pathret, __ATOMIC_RELAXED); }
 bw_ulong_t bw_drop_class(int idx) {
     return idx >= 0 && idx < BW_DROP_CLASSES ? __atomic_load_n(&drop_class[idx], __ATOMIC_RELAXED) : 0;
 }
