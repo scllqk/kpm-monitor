@@ -57,7 +57,8 @@ def ctl(kpatch, arg, su=False):
 def status_text(a):
     """触发一次 ctl0 status 并读取 dmesg 中最新 [KPMMON] 行（仅 --meta 时调用）。"""
     run_remote(ctl(a.kpatch, "status", getattr(a, "su", False)), a.serial, a.adb)
-    remote = priv(a, f"dmesg | grep -F {shlex.quote('[KPMMON]')} | tail -n 200")
+    remote = priv(a, f"dmesg | grep -F {shlex.quote('[KPMMON]')} | tail -n 200; "
+                     f"dmesg | grep -F 'kpm-monitor v' | tail -n 1")
     r = run_remote(remote, a.serial, a.adb)
     return r.stdout.decode(errors="replace").splitlines() if r.returncode == 0 else []
 
