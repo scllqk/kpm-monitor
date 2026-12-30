@@ -26,8 +26,15 @@
                    信号/退出清单与检测项汇总
   --summary-diff BEFORE - 与 before dump 比较，列出新增/消失的检测项与 KILL 是否消失
   --handoff      - 从已解析 pc 输出可直接执行的 stackplz / ktrace 断点命令
+  --cntfrq HZ    - cntvct_el0 频率(Hz)，LIFECYCLE ts=cntvct 时把 cycle ts 换算为 ns/msec
+  --t0 EPOCH     - 相对时间基准（Unix 秒/毫秒或 ISO8601），对齐到墙钟时间
+  --collapse-cross-cpu - 合并相邻同 (type,uid,pid,comm,value) 的跨 CPU 重复事件为 xN 行
+  --report       - 反调试链报告：按 pid/thread + pPID#gGEN 代际分组，串起
+                   needle -> PATH_RET -> CALLER/STACK -> KILL_SITE -> EXIT_GROUP
+  --fingerprint-out PATH - 导出检测面指纹 JSON（needle 路径、命中/未命中计数、pc 簇）
+  --meta-in FILE - 读取 dump --meta 生成的 meta.json（自动补 cntfrq/maps/t0）
 """
-import sys, struct, json, re, os, posixpath
+import sys, struct, json, re, os, posixpath, datetime
 from collections import namedtuple, defaultdict, Counter
 
 T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
@@ -38,13 +45,16 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
      30:"PATH_RET", 31:"CLONE_THREAD",
      32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE",
-     37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER"}
+     37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER",
+     41:"STACK", 42:"CLONE_RET", 43:"MINCORE", 44:"PIDFD_SIGNAL"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
-SIGTYPES = {9,10,11,12,13,14,18}
+SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
 PATHTYPES = {1,2,3,4,5,22,24}
-CALLER_TYPES = {40}
+CALLER_TYPES = {40,41}
 PC_TYPES = CALLER_TYPES | SIG_PC_TYPES
+JIFFIES_HZ = 100          # 旧版 jiffies 时间戳默认频率（仅 --t0 换算时使用）
+CLONE_THREAD_FLAG = 0x00010000
 # CALLER(type 40) tag = 原始 syscall 事件类型号（v5.7.2+）
 CALLER_TAGS = {1:"OPENAT", 2:"GETDENTS", 3:"FACCESS",
                4:"READLINK", 5:"FSTAT", 22:"STATX"}
@@ -65,8 +75,10 @@ MODES = {"sig", "path", "all", "trace", "proc", "read"}
 
 Event = namedtuple("Event",
     "ts uid pid seq typ n comm val raw pc lr fp sp pc_sym lr_sym "
-    "path ret sig code caller_tag orig_type hits",
-    defaults=(b"", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, (), 0))
+    "path ret sig code caller_tag orig_type hits "
+    "frames stack_pid clone_child clone_parent clone_flags collapse",
+    defaults=(b"", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, (), 0,
+              (), 0, 0, 0, 0, 0))
 
 def decode_value(typ, d):
     if typ in PATHTYPES | {15}:
@@ -95,6 +107,26 @@ def decode_value(typ, d):
         path = d[24:].split(b"\0")[0].decode(errors="replace")
         nm = CALLER_TAGS.get(tag, str(tag))
         return f"caller={nm} pc=0x{pc:x} lr=0x{lr:x} path={path}"
+    if typ == 41:  # STACK(v6.0): tag(4)|pid(4)@4|pc(8)@8|lr(8)@16|7 frames(8)@24|count(1)@80
+        tag, spid = struct.unpack_from("<iI", d)
+        pc, lr = struct.unpack_from("<QQ", d, 8)
+        cnt = d[80] if len(d) > 80 else 0
+        frames = struct.unpack_from("<7Q", d, 24)[:min(cnt, 7)]
+        nm = CALLER_TAGS.get(tag, str(tag))
+        fr = ",".join(f"0x{x:x}" for x in frames)
+        return (f"stack={nm}({tag}) pid={spid} pc=0x{pc:x} lr=0x{lr:x} "
+                f"count={cnt} frames=[{fr}]")
+    if typ == 42:  # CLONE_RET(v6.0): child_pid(4)@0|parent_pid(4)@4|flags(8)@8
+        child, parent = struct.unpack_from("<ii", d)
+        flags = struct.unpack_from("<Q", d, 8)[0]
+        kind = "CLONE_THREAD" if flags & CLONE_THREAD_FLAG else "CLONE_PROC"
+        return f"child={child} parent={parent} flags=0x{flags:x} ({kind})"
+    if typ == 43:  # MINCORE(v6.0): addr(8)@0|len(8)@8
+        addr, ln = struct.unpack_from("<QQ", d)
+        return f"addr=0x{addr:x} len={ln}(0x{ln:x})"
+    if typ == 44:  # PIDFD_SIGNAL(v6.0): pidfd(4)@0|sig(4)@4|flags(4)@8
+        pidfd, sig, flags = struct.unpack_from("<iii", d)
+        return f"pidfd={pidfd} sig={sig}({SIG.get(sig,'?')}) flags=0x{flags:x}"
     if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|statxmask(4)@12|path(60)@16
         ot = struct.unpack_from("<i", d)[0]
         ret = struct.unpack_from("<q", d, 4)[0]
@@ -261,6 +293,22 @@ def _meta(typ, d):
         kw["pc"] = struct.unpack_from("<Q", d, 8)[0]
         kw["lr"] = struct.unpack_from("<Q", d, 16)[0]
         kw["path"] = d[24:].split(b"\0")[0].decode(errors="replace")
+    elif typ == 41 and len(d) >= 24:
+        tag, spid = struct.unpack_from("<iI", d)
+        pc, lr = struct.unpack_from("<QQ", d, 8)
+        cnt = d[80] if len(d) > 80 else 0
+        frames = struct.unpack_from("<7Q", d, 24)[:min(cnt, 7)]
+        kw["caller_tag"] = tag
+        kw["stack_pid"] = spid
+        kw["pc"] = pc
+        kw["lr"] = lr
+        kw["frames"] = frames
+        if frames: kw["fp"] = frames[0]
+    elif typ == 42 and len(d) >= 16:
+        kw["clone_child"], kw["clone_parent"] = struct.unpack_from("<ii", d)
+        kw["clone_flags"] = struct.unpack_from("<Q", d, 8)[0]
+    elif typ == 44 and len(d) >= 8:
+        kw["sig"] = struct.unpack_from("<i", d, 4)[0]
     elif typ in SIG_PC_TYPES and len(d) >= 12:
         kw["sig"] = struct.unpack_from("<I", d, 8)[0]
         if len(d) >= 20: kw["pc"] = struct.unpack_from("<Q", d, 12)[0]
@@ -326,28 +374,32 @@ class AddrMaps:
             return f"{hit[0]}+0x{hit[1]:x}"
         return ""
 
+def parse_maps_lines(lines):
+    """解析 /proc/<pid>/maps 与 tombstone 文本行（含单引号分隔符）。"""
+    ranges, exact = [], {}
+    for raw in lines:
+        # tombstone 里的单引号既可能包路径，也可能包地址字段，统一视作分隔符
+        line = raw.replace("'", " ")
+        m = MAPS_RE.match(line)
+        if m:
+            start, end, _perm, off, name = (int(m.group(1), 16), int(m.group(2), 16),
+                                             m.group(3), int(m.group(4), 16), m.group(5).strip())
+            if name.startswith("[") or not name:
+                continue
+            ranges.append((start, end, off, posixpath.basename(name)))
+            continue
+        m = BT_RE.match(line)
+        if m:
+            addr = int(m.group(1), 16)
+            name = posixpath.basename(m.group(2))
+            off = int(m.group(3), 16) if m.group(3) else addr
+            exact[addr] = (name, off)
+    return AddrMaps(ranges, exact)
+
 def load_maps(path):
     """解析 /proc/<pid>/maps 与 tombstone（含单引号分隔的地址/路径）。"""
-    ranges, exact = [], {}
     with open(path, "r", errors="replace") as f:
-        for raw in f:
-            # tombstone 里的单引号既可能包路径，也可能包地址字段，统一视作分隔符
-            line = raw.replace("'", " ")
-            m = MAPS_RE.match(line)
-            if m:
-                start, end, _perm, off, name = (int(m.group(1), 16), int(m.group(2), 16),
-                                                 m.group(3), int(m.group(4), 16), m.group(5).strip())
-                if name.startswith("[") or not name:
-                    continue
-                ranges.append((start, end, off, posixpath.basename(name)))
-                continue
-            m = BT_RE.match(line)
-            if m:
-                addr = int(m.group(1), 16)
-                name = posixpath.basename(m.group(2))
-                off = int(m.group(3), 16) if m.group(3) else addr
-                exact[addr] = (name, off)
-    return AddrMaps(ranges, exact)
+        return parse_maps_lines(f)
 
 def _subst_addr(val, label, addr, sym):
     if sym:
@@ -368,18 +420,102 @@ def resolve_events(events, maps):
             out.append(e)
     return out
 
-def line(e, mark=" "):
+# ---------- 时间单位 / 跨 CPU 折叠 ----------
+
+def detect_ts_unit(events):
+    """LIFECYCLE 含 ts=cntvct 即 v6 cntvct_el0 cycles，否则旧版 jiffies。"""
+    for e in events:
+        if e.typ == 15 and "ts=cntvct" in (e.val or getattr(e, "path", "")):
+            return "cntvct"
+    return "jiffies"
+
+def parse_t0(value):
+    """--t0 支持 Unix 秒(浮点)、Unix 毫秒(>1e11) 或 ISO8601 时间戳。"""
+    if value is None or value == "":
+        return None
+    s = str(value).strip()
+    try:
+        v = float(s)
+        return v / 1000.0 if abs(v) >= 1e11 else v
+    except ValueError:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+
+class Clock:
+    """把原始 ts 按自动识别的单位换算成 ns/msec，并可对齐到墙钟。"""
+
+    def __init__(self, unit="jiffies", cntfrq=None, t0=None):
+        self.unit = unit
+        self.cntfrq = cntfrq
+        self.t0 = t0
+
+    @property
+    def active(self):
+        return self.cntfrq is not None or self.t0 is not None
+
+    def ns(self, ts):
+        if self.unit == "cntvct" and self.cntfrq:
+            return ts * 1_000_000_000.0 / float(self.cntfrq)
+        return ts * 1_000_000_000.0 / float(JIFFIES_HZ)
+
+    def wall(self, ts):
+        if self.t0 is None:
+            return None
+        return datetime.datetime.fromtimestamp(
+            self.t0 + self.ns(ts) / 1_000_000_000.0,
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def label(self, ts):
+        ns = self.ns(ts)
+        w = self.wall(ts)
+        t = f"{ns:.0f}ns({ns / 1_000_000.0:.3f}ms)"
+        return (w + " " + t) if w else t
+
+def collapse_cross_cpu(events):
+    """合并相邻完全同 (type,uid,pid,comm,value) 的跨 CPU 重复事件为一条 xN。
+
+    128B 记录头不含 cpu id；per-CPU 去重只压制同 CPU 重复，因此全局 seq
+    有序 dump 中相邻同键事件来自不同 CPU（或 dedup 窗口边界）。
+    """
+    out = []
+    for e in events:
+        key = (e.typ, e.uid, e.pid, e.comm, e.val)
+        occ = max(e.n, 1)
+        if out and out[-1][0] == key:
+            out[-1][2] += occ
+            out[-1][3] += 1
+        else:
+            out.append([key, e, occ, 1])
+    return [first._replace(n=total, collapse=cnt) for _, first, total, cnt in out]
+
+def line(e, mark=" ", clock=None):
     ts, uid, pid, seq, typ, n, comm, val = e[:8]
-    return f"{mark}{seq:6d} u{uid:<6d} p{pid:<6d} {str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}"
+    t = f" {clock.label(ts):>34s}" if clock and clock.active else ""
+    c = f" [cross-cpu x{e.collapse}]" if e.collapse > 1 else ""
+    return (f"{mark}{seq:6d}{t} u{uid:<6d} p{pid:<6d} "
+            f"{str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}{c}")
 
 # ---------- jsonl / summary / diff / handoff ----------
 
-def event_json(e):
+def event_json(e, clock=None):
     o = {"seq": e.seq, "ts": e.ts, "uid": e.uid, "pid": e.pid,
          "typ": e.typ, "type": T.get(e.typ, f"TYPE{e.typ}"), "n": e.n,
          "comm": e.comm, "val": e.val}
+    if clock and clock.active:
+        o["ts_unit"] = clock.unit
+        o["ts_ns"] = round(clock.ns(e.ts))
+        o["ts_msec"] = round(clock.ns(e.ts) / 1_000_000.0, 6)
+        if clock.cntfrq and clock.unit == "cntvct":
+            o["cntfrq"] = clock.cntfrq
+        w = clock.wall(e.ts)
+        if w: o["ts_wall"] = w
     for k in ("pc", "lr", "fp", "sp", "pc_sym", "lr_sym", "path",
-              "ret", "sig", "code", "caller_tag", "orig_type", "hits"):
+              "ret", "sig", "code", "caller_tag", "orig_type", "hits",
+              "frames", "stack_pid", "clone_child", "clone_parent", "clone_flags",
+              "collapse"):
         v = getattr(e, k)
         if v:
             o[k] = list(v) if isinstance(v, tuple) else v
@@ -503,27 +639,219 @@ def format_handoff(events):
                 cmds.append(c)
     return "\n".join(cmds)
 
+# ---------- v6 反调试链报告 / 检测面指纹 ----------
+
+def generation_tags(events):
+    """pPID#gGEN 代际：CLONE_RET 继承父代际，EXECVE 递增当前 pid 代际。"""
+    gen, parent, tags = defaultdict(int), {}, {}
+    for e in events:
+        if e.typ == 42 and e.clone_child:
+            c, p = e.clone_child, e.clone_parent
+            g = gen.get(p, gen.get(e.pid, 0))
+            gen[c] = g
+            parent[c] = p
+            tags[e.seq] = f"p{e.pid}#g{gen.get(e.pid, 0)}"
+        if e.typ == 5 and e.pid:
+            gen[e.pid] += 1
+            tags[e.seq] = f"p{e.pid}#g{gen[e.pid]}"
+        tags.setdefault(e.seq, f"p{e.pid}#g{gen.get(e.pid, 0)}")
+    return tags, parent, dict(gen)
+
+def _chain_step(e, tag, clock):
+    """把事件归类为反调试链上的一个语义节点，返回 (stage, text) 或 None。"""
+    ts = f"{clock.label(e.ts)} " if clock and clock.active else ""
+    pre = f"seq={e.seq:<5d} {tag} "
+    t = T.get(e.typ, f"TYPE{e.typ}")
+    if e.typ == 30:
+        st = "HIT" if e.ret == 0 else ("ENOENT" if e.ret == -2 else f"ret={e.ret}")
+        return "PATH_RET", (f"{pre}[PATH_RET {st}] {ts}{t}({e.orig_type}) "
+                            f"orig={T.get(e.orig_type, str(e.orig_type))} path={e.path}"
+                            + (f" needle={','.join(e.hits)}" if e.hits else ""))
+    if e.typ == 40:
+        return "CALLER", (f"{pre}[CALLER] {ts}caller={CALLER_TAGS.get(e.caller_tag, str(e.caller_tag))} "
+                          f"pc=0x{e.pc:x}" + (f"({e.pc_sym})" if e.pc_sym else "")
+                          + f" lr=0x{e.lr:x}" + (f"({e.lr_sym})" if e.lr_sym else "")
+                          + (f" path={e.path}" if e.path else ""))
+    if e.typ == 41:
+        sym = f"({e.pc_sym})" if e.pc_sym else ""
+        fr = ",".join(f"0x{x:x}" for x in e.frames)
+        return "STACK", (f"{pre}[STACK] {ts}stack={CALLER_TAGS.get(e.caller_tag, str(e.caller_tag))} "
+                         f"pid={e.stack_pid} pc=0x{e.pc:x}{sym} lr=0x{e.lr:x} "
+                         f"count={len(e.frames)} frames=[{fr}]")
+    if e.typ in (12, 18):
+        return "EXIT_GROUP", f"{pre}[EXIT_GROUP] {ts}{t} code={e.code}"
+    if e.typ in SIGTYPES:
+        st = f"sig={e.sig}({SIG.get(e.sig, '?')})" if e.sig else t
+        pc = f" pc=0x{e.pc:x}" + (f"({e.pc_sym})" if e.pc_sym else "") if e.pc else ""
+        return "KILL_SITE", f"{pre}[KILL_SITE] {ts}{t} {st}{pc}"
+    if e.typ == 42:
+        kind = "thread" if (e.clone_flags & CLONE_THREAD_FLAG) else "process"
+        return "CLONE_RET", (f"{pre}[CLONE_RET] {ts}child={e.clone_child} "
+                             f"parent={e.clone_parent} flags=0x{e.clone_flags:x}({kind})")
+    if e.typ == 5:
+        return "EXECVE", f"{pre}[EXECVE] {ts}path={e.path}"
+    if e.hits and e.typ in (1, 3, 4, 22, 24, 27, 28, 36):
+        return "NEEDLE", (f"{pre}[NEEDLE] {ts}{t} needle={','.join(e.hits)} "
+                          f"path={e.path or e.val[:60]}")
+    return None
+
+def format_report(events, clock=None):
+    tags, parent, _gens = generation_tags(events)
+    groups = defaultdict(list)
+    for e in events:
+        groups[(e.pid, tags.get(e.seq, f"p{e.pid}#g0"))].append(e)
+    out = [f"=== ANTI-DEBUG CHAIN REPORT ({len(events)} events, {len(groups)} pid/thread groups) ==="]
+    for (pid, tag), evs in sorted(groups.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        comm = next((e.comm for e in evs if e.comm), "")
+        uid = next((e.uid for e in evs if e.uid), 0)
+        par = parent.get(pid, "-")
+        steps = [(e, s) for e in evs for s in [_chain_step(e, tag, clock)] if s]
+        stages, seen = [], set()
+        for _, (st, _) in steps:
+            if st not in seen:
+                seen.add(st); stages.append(st)
+        full = all(any(s in seen for s in grp) for grp in (
+            ("NEEDLE", "PATH_RET"), ("CALLER", "STACK"), ("KILL_SITE",), ("EXIT_GROUP",)))
+        hdr = (f"--- {tag} uid={uid} pid={pid} parent={par} comm={comm} "
+               f"events={len(evs)} stages={'>'.join(stages) or '-'}")
+        if full: hdr += " *** FULL CHAIN ***"
+        out.append(hdr)
+        if not steps:
+            out.append("    (no anti-debug chain nodes)")
+        for i, (e, (st, text)) in enumerate(steps):
+            out.append("  " + ("" if i == 0 else "-> ") + text)
+    return "\n".join(out)
+
+def _pc_cluster_key(addr, sym):
+    if sym:
+        m = re.match(r"^(.+)\+0x([0-9a-fA-F]+)$", sym)
+        if m:
+            return f"{m.group(1)}+0x{(int(m.group(2), 16) & ~0xfff):x}"
+        return sym
+    return f"page:0x{addr & ~0xfff:x}"
+
+def build_fingerprint(events, unit="jiffies", cntfrq=None):
+    needle_paths = defaultdict(lambda: {"hits": 0, "misses": 0, "probes": 0, "needles": set()})
+    hit_miss = Counter()
+    by_needle = defaultdict(Counter)
+    clusters = defaultdict(lambda: {"count": 0, "symbols": set(), "types": set(),
+                                    "pids": set(), "pages": set()})
+    tags, parent, gens = generation_tags(events)
+    generations = defaultdict(lambda: {"events": 0, "uid": 0, "comm": "", "pid": 0})
+    for e in events:
+        tag = tags.get(e.seq, f"p{e.pid}#g0")
+        g = generations[tag]
+        g["events"] += 1
+        g["pid"] = e.pid
+        if e.uid: g["uid"] = e.uid
+        if e.comm and not g["comm"]: g["comm"] = e.comm
+        if e.typ == 30 and e.path:
+            st = "HIT" if e.ret == 0 else ("ENOENT" if e.ret == -2 else "other")
+            hit_miss["path_ret_" + st] += 1
+            needles = e.hits or path_hits(e.path)
+            rec = needle_paths[e.path]
+            if needles:
+                hit_miss["needle_" + st] += 1
+                rec["probes"] += 1
+                if st == "HIT": rec["hits"] += 1
+                elif st == "ENOENT": rec["misses"] += 1
+                rec["needles"].update(needles)
+                for nd in needles: by_needle[nd][st] += 1
+        elif e.hits and e.typ in (1, 3, 4, 22, 24, 27, 28, 36) and (e.path or e.val):
+            p = e.path or e.val[:60]
+            rec = needle_paths[p]
+            rec["probes"] += 1
+            rec["needles"].update(e.hits)
+            for nd in e.hits: by_needle[nd]["probe"] += 1
+        pcs = []
+        if e.typ in PC_TYPES:
+            pcs.append((e.pc, e.pc_sym))
+            if e.lr: pcs.append((e.lr, e.lr_sym))
+            if e.typ == 41:
+                pcs.extend((f, "") for f in e.frames)
+        for addr, sym in pcs:
+            if not addr: continue
+            key = _pc_cluster_key(addr, sym)
+            c = clusters[key]
+            c["count"] += 1
+            c["types"].add(T.get(e.typ, str(e.typ)))
+            c["pids"].add(e.pid)
+            c["pages"].add(f"0x{addr & ~0xfff:x}")
+            if sym: c["symbols"].add(sym)
+            else: c["symbols"].add(f"0x{addr:x}")
+    return {
+        "schema": "kpmmon-fingerprint-v1",
+        "ts_unit": unit,
+        "cntfrq": cntfrq,
+        "total_events": len(events),
+        "needle_paths": {p: {"hits": r["hits"], "misses": r["misses"],
+                             "probes": r["probes"], "needles": sorted(r["needles"])}
+                         for p, r in sorted(needle_paths.items())},
+        "hit_miss_counts": {
+            "path_ret_hit": hit_miss["path_ret_HIT"],
+            "path_ret_enoent": hit_miss["path_ret_ENOENT"],
+            "path_ret_other": hit_miss["path_ret_other"],
+            "needle_hit": hit_miss["needle_HIT"],
+            "needle_enoent": hit_miss["needle_ENOENT"],
+            "needle_probe": sum(v["probe"] for v in by_needle.values()),
+            "by_needle": {nd: dict(sorted(v.items())) for nd, v in sorted(by_needle.items())},
+        },
+        "pc_clusters": [
+            {"cluster": k, "count": c["count"],
+             "types": sorted(c["types"]), "pids": sorted(c["pids"]),
+             "pages": sorted(c["pages"]), "symbols": sorted(c["symbols"])[:16]}
+            for k, c in sorted(clusters.items(), key=lambda kv: (-kv[1]["count"], kv[0]))
+        ],
+        "generations": dict(sorted(generations.items())),
+        "clone_parent": {str(k): v for k, v in sorted(parent.items())},
+    }
+
 # ---------- CLI ----------
 
 def parse_args(argv):
-    """兼容旧位置参数，同时允许 --maps/--jsonl/--summary/--summary-diff/--handoff 出现在任意位置。"""
+    """兼容旧位置参数，同时允许所有 --选项 出现在任意位置。"""
     maps_path, jsonl, summary = None, False, False
     before, handoff = [], False
+    cntfrq, t0 = None, None
+    collapse, report = False, False
+    fp_out, meta_in = None, None
+    val_opts = {"--maps": "maps", "--summary-diff": "before", "--cntfrq": "cntfrq",
+                "--t0": "t0", "--fingerprint-out": "fp", "--meta-in": "meta"}
+    bool_opts = {"--jsonl": "jsonl", "--summary": "summary", "--handoff": "handoff",
+                 "--collapse-cross-cpu": "collapse", "--report": "report"}
     pos = []
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a == "--maps" and i + 1 < len(argv):
-            maps_path = argv[i+1]; i += 2; continue
-        if a.startswith("--maps="):
-            maps_path = a.split("=", 1)[1]; i += 1; continue
-        if a == "--summary-diff" and i + 1 < len(argv):
-            before.append(argv[i+1]); i += 2; continue
-        if a.startswith("--summary-diff="):
-            before.append(a.split("=", 1)[1]); i += 1; continue
-        if a == "--jsonl": jsonl = True; i += 1; continue
-        if a == "--summary": summary = True; i += 1; continue
-        if a == "--handoff": handoff = True; i += 1; continue
+        key, inline = None, None
+        if "=" in a and a.split("=", 1)[0] in val_opts:
+            key, inline = a.split("=", 1)
+            i += 1
+        elif a in val_opts and i + 1 < len(argv):
+            key, inline = a, argv[i + 1]
+            i += 2
+        if key:
+            dst = val_opts[key]
+            if dst == "maps": maps_path = inline
+            elif dst == "before": before.append(inline)
+            elif dst == "cntfrq":
+                try: cntfrq = int(inline)
+                except ValueError:
+                    print("--cntfrq 需要正整数 Hz", file=sys.stderr); raise SystemExit(2)
+                if cntfrq <= 0:
+                    print("--cntfrq 需要正整数 Hz", file=sys.stderr); raise SystemExit(2)
+            elif dst == "t0": t0 = inline
+            elif dst == "fp": fp_out = inline
+            elif dst == "meta": meta_in = inline
+            continue
+        if a in bool_opts:
+            dst = bool_opts[a]
+            if dst == "jsonl": jsonl = True
+            elif dst == "summary": summary = True
+            elif dst == "handoff": handoff = True
+            elif dst == "collapse": collapse = True
+            elif dst == "report": report = True
+            i += 1; continue
         if a in ("-h", "--help"):
             print(__doc__); raise SystemExit(0)
         pos.append(a); i += 1
@@ -543,17 +871,49 @@ def parse_args(argv):
     uidf = int(rem[0]) if len(rem) > 0 and rem[0] else None
     count = int(rem[1]) if len(rem) > 1 and rem[1] else 30
     target = rem[2] if len(rem) > 2 and rem[2] else None
-    return files, mode, uidf, count, target, maps_path, jsonl, summary, before, handoff
+    return (files, mode, uidf, count, target, maps_path, jsonl, summary, before, handoff,
+            cntfrq, t0, collapse, report, fp_out, meta_in)
 
 def main():
     (files, mode, uidf, count, target,
-     maps_path, jsonl, summary, before, handoff) = parse_args(sys.argv[1:])
-    maps = load_maps(maps_path) if maps_path else None
+     maps_path, jsonl, summary, before, handoff,
+     cntfrq, t0, collapse, report, fp_out, meta_in) = parse_args(sys.argv[1:])
+    meta, maps_text = {}, None
+    if meta_in:
+        with open(meta_in, "r", errors="replace") as f:
+            meta = json.load(f)
+        if maps_path is None: maps_path = meta.get("maps_path") or meta.get("maps")
+        maps_text = meta.get("maps_text") or meta.get("maps")
+        if cntfrq is None: cntfrq = meta.get("cntfrq")
+        if t0 is None: t0 = meta.get("t0") or meta.get("t0_epoch")
+    if maps_path and os.path.isfile(maps_path):
+        maps = load_maps(maps_path)
+    elif isinstance(maps_text, str) and maps_text.strip():
+        maps = parse_maps_lines(maps_text.splitlines())
+    else:
+        maps = None
     events, dupes, strides = load_events(files)
     events = resolve_events(events, maps)
     if uidf is not None:
         events = [e for e in events if e.uid == uidf]
+    if collapse:
+        events = collapse_cross_cpu(events)
+    unit = detect_ts_unit(events)
+    if unit == "jiffies" and meta.get("ts_unit") == "cntvct":
+        unit = "cntvct"  # meta.json（F11 归档）可补全未含 LIFECYCLE 的片段
+    clock = Clock(unit, cntfrq=cntfrq, t0=parse_t0(t0)) if (cntfrq is not None or t0 is not None) else None
 
+    if report or fp_out:
+        if report:
+            print(format_report(events, clock))
+        if fp_out:
+            fp = build_fingerprint(events, unit, clock.cntfrq if clock else None)
+            with open(fp_out, "w") as f:
+                json.dump(fp, f, sort_keys=True, indent=2, ensure_ascii=False)
+                f.write("\n")
+            if not report:
+                print(f"fingerprint written: {fp_out}", file=sys.stderr)
+        return
     if handoff:
         print(format_handoff(events))
         return
@@ -566,7 +926,7 @@ def main():
         return
     if jsonl:
         for e in events:
-            print(event_json(e))
+            print(event_json(e, clock))
         return
 
     if mode == "trace":
@@ -587,10 +947,10 @@ def main():
         for k in crash:
             c = events[k]
             print("=" * 100)
-            print("目标节点:", line(c, ">"))
+            print("目标节点:", line(c, ">", clock))
             print(f"--- 前 {min(count,k)} 个节点（* = 同 pid） ---")
             for e in events[max(0, k-count):k]:
-                print(line(e, "*" if e[2] == c[2] else " "))
+                print(line(e, "*" if e[2] == c[2] else " ", clock))
         return
 
     if mode == "proc":
@@ -671,8 +1031,8 @@ def main():
 
     for e in events:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39): continue
-        print(line(e))
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,41,42,43,44): continue
+        print(line(e, clock=clock))
 
 if __name__ == "__main__":
     try:

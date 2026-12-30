@@ -22,7 +22,7 @@ kpm-monitor 版本历史。当前版本见 README。
   interesting 路径；PATH_RET 补失败 openat；工具增多文件 seq 合并、`--maps`/`--handoff`/
   `--summary-diff`/`--report`/指纹 JSON/宿主机 `tools/kpmmon.py` 薄 CLI。
   ④ **验证**：GitHub Actions CI 全绿（U 符号白名单 + `version=6.0.0`/`v6.0.0-init ts=cntvct`/
-  `v6.0.0-selftest` 双向断言），本机解码器合成夹具自测 33/33；真机双边验收待设备在线。
+  `v6.0.0-selftest` 双向断言），本机解码器合成夹具自测 59/59；真机双边验收待设备在线。
 
 > **v5.6.0–v5.6.3 已废弃并回滚（2026-11-26）**：这四版尝试"needle 过滤式稀疏采样"——想在 KPM 层读出壳读到的字节内容。真机结论：(1) 恒丰逐字节读、单次 ret=1，采样累加凑不满 64B，真实场景 `scans=0`，目标未达成；(2) v5.6.3 把 `strncpy_from_user_nofault` 放进 `bw_lock_a()` 自旋锁内调用，原子上下文触发软锁死，设备卡死重启。根因是"壳读到的字节有何意义"属观测层次天花板——needle 比较在 so/VMP 内部完成、不经 syscall，KPM 看不见；判决证据应走静态逆向，非内核采样。当前版本 **v5.7.1**（纯只读监视器，main 线含 BW_CALLER + 4.4 适配），仓库/release/设备一致。
 

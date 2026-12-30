@@ -2,20 +2,30 @@
 """kpm-monitor host-side CLI（纯 stdlib，仅通过 'adb shell' 驱动，无设备端守护/客户端二进制）
 
 子命令:
-  arm <uid>                   clear + uid=<uid> 布防（uid 由参数传入，不硬编码）
+  arm <uid> [--mark TAG] [--launch SHELL_CMD]
+                              clear + uid=<uid> + 可选 mark + 可选 shell_cmd 布防
   status                      读取 dmesg 中 [KPMMON] 状态行
-  dump                        增量排空内核 ring 到带时间戳的本地 .bin
+  dump [--meta] [--maps FILE] [--cntfrq HZ]
+                              增量排空内核 ring 到带时间戳的本地 .bin，
+                              --meta 在 .bin 旁写 meta.json（F11 可重解码归档）
+  peek                        只读快照 .kpmmonpeek（非破坏性，uid 0/1000/2000）
+  mark TAG                    ctl0 mark=TAG 打 lifecycle 标记
+  stage MASK                  ctl0 stage=MASK 动态 hook 分级
+  selftest                    ctl0 selftest
+  freeze 0|1                  ctl0 freeze_on_kill=0|1
   decode <args...>            透传给同目录 kpmmon_show.py
   diff <before> <after>       比较两个 dump 的检测项与 KILL 是否消失
 
-设备通过 -s/--serial 指定（可为 IP:port，但从不硬编码）。kpatch 路径由 --kpatch 指定。
+设备通过 -s/--serial 指定（可为 IP:port，但从不硬编码）；uid 总由参数传入。
+kpatch 路径由 --kpatch 指定。
 """
-import argparse, os, sys, shlex, subprocess, datetime, time
+import argparse, os, sys, shlex, subprocess, datetime, time, json, re
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 SHOW_PY = os.path.join(TOOLS_DIR, "kpmmon_show.py")
 DEFAULT_KPATCH = "/data/adb/modules/KPatch-Next/bin/kpatch"
 DUMP_PATH = "/data/local/tmp/.kpmmondump"
+PEEK_PATH = "/data/local/tmp/.kpmmonpeek"
 
 def adb_cmd(args, serial=None, adb="adb"):
     return [adb] + (["-s", serial] if serial else []) + args
@@ -37,16 +47,81 @@ def show_result(r, label=None):
     return r.returncode
 
 def ctl(kpatch, arg):
-    return f"{shlex.quote(kpatch)} kpm ctl0 kpm-monitor {arg}"
+    return f"{shlex.quote(kpatch)} kpm ctl0 kpm-monitor {shlex.quote(str(arg))}"
+
+def status_text(a):
+    """触发一次 ctl0 status 并读取 dmesg 中最新 [KPMMON] 行（仅 --meta 时调用）。"""
+    run_remote(ctl(a.kpatch, "status"), a.serial, a.adb)
+    remote = f"dmesg | grep {shlex.quote('[KPMMON]')} | tail -n 200"
+    r = run_remote(remote, a.serial, a.adb)
+    return r.stdout.decode(errors="replace").splitlines() if r.returncode == 0 else []
+
+KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(-?(?:0x[0-9a-fA-F]+|\d+|[^\s]+))")
+VER_RE = re.compile(r"\bv(\d+\.\d+\.\d+)\b")
+
+def parse_status_meta(lines):
+    version, cntfrq, params = None, None, {}
+    for ln in lines:
+        if version is None:
+            m = VER_RE.search(ln)
+            if m: version = m.group(1)
+        kv = dict(KV_RE.findall(ln))
+        if cntfrq is None and kv.get("cntfrq", "").isdigit():
+            cntfrq = int(kv["cntfrq"])
+        if "[KPMMON] status" in ln:
+            params = kv
+    if params and cntfrq is None and params.get("cntfrq", "").isdigit():
+        cntfrq = int(params["cntfrq"])
+    return version, cntfrq, params
+
+def write_meta(a, bin_path, bin_bytes):
+    lines = status_text(a)
+    version, cntfrq, params = parse_status_meta(lines)
+    if a.cntfrq is not None:
+        cntfrq = a.cntfrq
+    v = None
+    if version:
+        v = tuple(int(x) for x in version.split("."))
+    unit = "cntvct" if (v and v >= (6, 0, 0)) else ("jiffies" if version else "unknown")
+    meta = {
+        "schema": "kpmmon-meta-v1",
+        "created": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "bin": os.path.basename(bin_path),
+        "bin_bytes": len(bin_bytes),
+        "bin_events": len(bin_bytes) // 128,
+        "kpm_version": version,
+        "ts_unit": unit,
+        "cntfrq": cntfrq,
+        "ctl0_params": params,
+        "status_lines": lines[-10:],
+        "maps_path": a.maps,
+        "t0_epoch": a.t0,
+    }
+    if a.maps and os.path.isfile(a.maps):
+        with open(a.maps, "r", errors="replace") as f:
+            meta["maps_text"] = f.read()
+    meta_name = "meta.json" if a.repeat == 1 else (os.path.splitext(os.path.basename(bin_path))[0] + ".meta.json")
+    meta_path = os.path.join(os.path.dirname(bin_path), meta_name)
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, sort_keys=True, indent=2, ensure_ascii=False)
+        f.write("\n")
+    print(f"{meta_path}  kpm={version or 'unknown'} cntfrq={cntfrq} unit={unit}")
+    return meta_path
 
 def cmd_arm(a):
     uid = str(a.uid)
     if not uid.isdigit():
         print("uid 必须为数字", file=sys.stderr); return 2
+    args = ["clear", f"uid={uid}"]
+    if a.mark:
+        args.append(f"mark={a.mark}")
     rc = 0
-    for arg in ("clear", f"uid={uid}"):
+    for arg in args:
         r = run_remote(ctl(a.kpatch, arg), a.serial, a.adb)
         rc = show_result(r, f"$ adb shell {ctl(a.kpatch, arg)}") or rc
+    if a.launch:
+        r = run_remote(a.launch, a.serial, a.adb)
+        rc = show_result(r, f"$ adb shell {a.launch}") or rc
     return rc
 
 def cmd_status(a):
@@ -57,9 +132,9 @@ def cmd_status(a):
     r = run_remote(remote, a.serial, a.adb)
     return show_result(r)
 
-def cmd_dump(a):
+def _snapshot(a, path, label):
     os.makedirs(a.output_dir, exist_ok=True)
-    remote = f"touch {shlex.quote(a.dump_path)}; cat {shlex.quote(a.dump_path)}"
+    remote = f"touch {shlex.quote(path)}; cat {shlex.quote(path)}"
     written = []
     for i in range(a.repeat):
         r = run_remote(remote, a.serial, a.adb, binary=True)
@@ -68,14 +143,43 @@ def cmd_dump(a):
             return r.returncode
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         name = f"{a.prefix}_{stamp}.bin"
-        path = os.path.join(a.output_dir, name)
-        with open(path, "wb") as f:
+        path_out = os.path.join(a.output_dir, name)
+        with open(path_out, "wb") as f:
             f.write(r.stdout)
-        written.append(path)
-        print(f"{path}  {len(r.stdout)} bytes  ({len(r.stdout) // 128} x128B)")
+        written.append(path_out)
+        print(f"{path_out}  {len(r.stdout)} bytes  ({len(r.stdout) // 128} x128B)")
+        if getattr(a, "meta", False):
+            write_meta(a, path_out, r.stdout)
         if i + 1 < a.repeat and a.interval > 0:
             time.sleep(a.interval)
     return 0
+
+def cmd_dump(a):
+    return _snapshot(a, a.dump_path, "dump")
+
+def cmd_peek(a):
+    return _snapshot(a, a.peek_path, "peek")
+
+def cmd_simple_ctl(a, arg):
+    r = run_remote(ctl(a.kpatch, arg), a.serial, a.adb)
+    return show_result(r, f"$ adb shell {ctl(a.kpatch, arg)}")
+
+def cmd_mark(a):
+    if not a.tag.strip():
+        print("mark TAG 不能为空", file=sys.stderr); return 2
+    return cmd_simple_ctl(a, f"mark={a.tag}")
+
+def cmd_stage(a):
+    m = a.mask.strip()
+    if not re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|\d+)", m):
+        print("stage MASK 须为十进制或 0x 十六进制掩码", file=sys.stderr); return 2
+    return cmd_simple_ctl(a, f"stage={m}")
+
+def cmd_selftest(a):
+    return cmd_simple_ctl(a, "selftest")
+
+def cmd_freeze(a):
+    return cmd_simple_ctl(a, f"freeze_on_kill={a.value}")
 
 def cmd_diff(a):
     cmd = [sys.executable, SHOW_PY, a.after, "--summary-diff", a.before]
@@ -90,8 +194,10 @@ def build_parser():
     p.add_argument("--kpatch", default=DEFAULT_KPATCH, help="设备端 kpatch 路径")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pa = sub.add_parser("arm", help="clear + uid=<uid>")
+    pa = sub.add_parser("arm", help="clear + uid=<uid> [+ mark] [+ shell_cmd]")
     pa.add_argument("uid", help="目标 uid（必传）")
+    pa.add_argument("--mark", default=None, help="可选 lifecycle 标记 mark=TAG")
+    pa.add_argument("--launch", default=None, help="可选布防后执行的 shell 命令")
     pa.set_defaults(func=cmd_arm)
 
     ps = sub.add_parser("status", help="读取 dmesg [KPMMON] 状态行")
@@ -99,13 +205,41 @@ def build_parser():
     ps.add_argument("--trigger", action="store_true", help="先调用 ctl0 status 触发新状态行")
     ps.set_defaults(func=cmd_status)
 
-    pd = sub.add_parser("dump", help="增量排空内核 ring 到时间戳 .bin")
-    pd.add_argument("-o", "--output-dir", default=".")
-    pd.add_argument("--prefix", default="kpmmon")
+    def snapshot_opts(sp, path_default, prefix_default):
+        sp.add_argument("-o", "--output-dir", default=".")
+        sp.add_argument("--prefix", default=prefix_default)
+        sp.add_argument("--repeat", type=int, default=1)
+        sp.add_argument("--interval", type=float, default=1.0)
+        sp.add_argument("--meta", action="store_true", help="在 .bin 旁写 meta.json（F11 可重解码归档）")
+        sp.add_argument("--maps", default=None, help="可选 /proc/<pid>/maps 或 tombstone 路径写入 meta")
+        sp.add_argument("--cntfrq", type=int, default=None, help="可选 cntfrq Hz 覆盖 meta 中的解析值")
+        sp.add_argument("--t0", default=None, help="可选相对时间基准（Unix 秒/ISO8601）写入 meta")
+        return sp
+
+    pd = snapshot_opts(sub.add_parser("dump", help="增量排空内核 ring 到时间戳 .bin"),
+                       DUMP_PATH, "kpmmon")
     pd.add_argument("--dump-path", default=DUMP_PATH)
-    pd.add_argument("--repeat", type=int, default=1)
-    pd.add_argument("--interval", type=float, default=1.0)
     pd.set_defaults(func=cmd_dump)
+
+    pp = snapshot_opts(sub.add_parser("peek", help="只读快照 .kpmmonpeek（非破坏性）"),
+                       PEEK_PATH, "kpmmon_peek")
+    pp.add_argument("--peek-path", default=PEEK_PATH)
+    pp.set_defaults(func=cmd_peek)
+
+    pm = sub.add_parser("mark", help="ctl0 mark=TAG")
+    pm.add_argument("tag")
+    pm.set_defaults(func=cmd_mark)
+
+    pst = sub.add_parser("stage", help="ctl0 stage=MASK")
+    pst.add_argument("mask")
+    pst.set_defaults(func=cmd_stage)
+
+    psl = sub.add_parser("selftest", help="ctl0 selftest")
+    psl.set_defaults(func=cmd_selftest)
+
+    pf = sub.add_parser("freeze", help="ctl0 freeze_on_kill=0|1")
+    pf.add_argument("value", choices=("0", "1"))
+    pf.set_defaults(func=cmd_freeze)
 
     pdif = sub.add_parser("diff", help="比较两个 dump（before -> after）")
     pdif.add_argument("before")

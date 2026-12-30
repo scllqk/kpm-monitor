@@ -6,3 +6,5 @@ before.bin=seq 1..10, after.bin=seq 9..15, tail.bin=seq 13..17 (overlap for seq 
 sigs.bin=seq 20..25 (signal types 10/11/13/14 + CALLER tags 4/5).
 legacy64.bin=3 x 64B legacy records. maps.txt / tombstone.txt are synthetic
 address maps with single-quote separators.
+v6.bin=16 cntvct-cycle events (LIFECYCLE ts=cntvct, types 41/42/43/44, chain).
+collapse.bin=4 events with 3 adjacent identical (cross-CPU) records.
