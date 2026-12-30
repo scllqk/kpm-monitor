@@ -2,8 +2,21 @@
 
 kpm-monitor 版本历史。当前版本见 README。
 
-> **当前版本 v6.0.1（2026-12-30，分支 `perf-percpu-ring`）**：8T / Mystic 4.19.325
-> 真机实测通过，已卸载复原。v5.7.1 为上一稳定版（回退包见备份目录）。
+> **当前版本 v6.0.4（2026-12-30，分支 `perf-percpu-ring`）**：CI 全绿；
+> v6.0.1 已通过 8T/Mystic 4.19 真机实测并卸载复原。v6.0.2 大 ring 在 8T 触发 panic 已回退。
+> 未配置任何开机自启。v5.7.1 为上一稳定版（回退包见备份目录）。
+
+- 6.0.4（2026-12-30，**回退大 ring，稳定性优先**）：回退 v6.0.2 的 8192 槽/CPU
+  （8×8192×136B≈8.9MB vzalloc）到实测稳定的 1024 槽/CPU（≈1.1MB）。
+  **真机事故**：v6.0.2 加载并在 `kpm unload` 时 8T 连续两次内核 panic；KP 记录的
+  `panic addr`（`ffffff97668c1b30` / `ffffffafee0c1b30`）均精确对应 `panic()` 符号，
+  pstore 无 console 记录，时间点吻合大 ring `vfree` 卸载路径；v6.0.1（1MB）此前反复加载/卸载稳定。
+  保留 v6.0.2 的两项安全修复（optional `openat2` 跳过、FP 空时 512B 有界 SP 扫描兜底与
+  解码器 `mode=fp|sp-scan`）与 v6.0.3 的跨 VA 桶过滤放宽。CI `52694892551` 绿、工具自测 59/59；
+  **6.0.4 尚未上机验证**（设备刚从 panic 恢复，未配置开机自启）。
+
+- 6.0.2/6.0.3（2026-12-30，**已撤回大 ring 改动**）：8192 槽/CPU + optional openat2 +
+  SP-scan 栈兜底；6.0.2 在 8T `unload` 触发 panic，禁止采用。
 
 - 6.0.1（2026-12-30，**8T/Mystic 4.19 真机实测修复**）：① R8 把 CALLER/STACK/PATH_RET
   cap 从 watch.c 迁到 ring.c 的 `uid + 动态过滤之后`，修非目标进程在布防前把 cap 烧空、

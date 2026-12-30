@@ -124,9 +124,9 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 
 ## 版本
 
-当前 **v6.0.1**（2026-12-30）：在 v6.0.0 基础上按 8T/Mystic 4.19 真机实测修三处
-（cap 只统计目标事件、`freeze_on_kill` 只对致命信号/布防 uid 退出生效、`fusedrop` 仅记真实丢弃），
-工具补 `--su` 适配非 root adb shell、`--cntfrq` 单位判定与 `meta.json` 版本取最新。
+当前 **v6.0.4**（2026-12-30）：保留 v6.0.1 的真机修复与 optional `openat2` 跳过、
+SP 扫描栈兜底；**回退 v6.0.2 的 8192/CPU 大 ring**（8.9MB vzalloc 在 8T/KP 卸载时触发
+内核 panic），恢复实测稳定的 1024/CPU（1.1MB）。已知取舍：热点 CPU 持续洪水会 drop-new。
 历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
