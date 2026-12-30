@@ -1,145 +1,142 @@
-# kpm-monitor
+# kpm-monitor v6.0.0
 
-KernelPatch / APatch 内核态 **App syscall 监视器（只读）**。记录目标 App 访问的路径、fd、网络连接、信号/退出、反调试类 syscall，并对 `/proc` 短读做内容采样；事件写入内核环形缓冲，用户态解码器还原成可读事件流，并支持从崩溃/退出点向前倒推。
+KernelPatch / APatch 内核态 **App syscall 只读监视器**，面向壳反调试对抗取证。
+记录目标 App 的路径/fd/网络/信号/退出/反调试类 syscall 与用户态调用链，事件经
+**per-CPU 无锁环形缓冲**由魔法路径导出，用户态解码器还原事件流、检测链与抹前/抹后差分。
 
-## 能力
+## 能力（v6.0.0）
 
-- **28 个 syscall hook**：`openat` / `readlinkat` / `faccessat` / `newfstatat` / `statx` / `read` / `pread64` / `getdents64` / `execve` / `clone` / `socket` / `connect` / `sendto` / `ptrace` / `kill` / `tgkill` / `tkill` / `rt_sigqueueinfo` / `rt_tgsigqueueinfo` / `rt_sigaction` / `sigaltstack` / `sched_getaffinity` / `prctl` / `personality` / `kcmp` / `exit` / `exit_group` / `close`
-- **路径访问取证**：fd → 路径回溯；路径类 syscall 记录返回值（`PATH_RET`，例如 `ret=-2` ENOENT = 未命中）
-- **调用点定位**：`BW_CALLER` 给 `/proc` 路径访问附用户态 `pc/lr`；`KILL_SITE` 给信号事件附 `pc`，可换算到 so/libc 偏移，定位具体 kill gate
-- **内容采样**：`PROC_READ`（分块读 status/net/tcp 等）、`MAPS_SAMPLE`、`DIRENT`、`PREAD_SAMPLE`、`READ_SAMPLE`（短读拼串）
-- **防洪水**：双账本熔断（落盘 100 万 / 原始准入 400 万）、信号入口限流、未登记短读 1/256 节流、自动回静默
-- **uid 门控**：未设 uid 时完全静默；`uid=NNNN` 只记目标进程，信号/退出类豁免
+- **31 个 syscall hook**（28 个原有 + `mincore` / `pidfd_send_signal` / `openat2`），默认全静默；
+  4.19 `__arm64_sys_*(const struct pt_regs *)` 按真实 1 参签名挂钩，4.4 `sys_*` 直参；
+- **per-CPU 无锁 ring**：总预算固定 8192 条（按 `nr_cpu_ids` 动态 `vzalloc`，无 vzalloc 时静态兜底）；
+  原子预留 + 每槽 `committed` 两段发布；满载 **drop-new**（写者永不推进 tail），无全局自旋锁；
+- **检测面取证**：`PATH_RET`（含失败 `openat` 的 ENOENT/EACCES）、fd→路径表 4096 槽带淘汰与压力计数、
+  `PROC_READ`/`MAPS_SAMPLE`/`DIRENT`/`READ_SAMPLE`/`PREAD_SAMPLE` 有界内容采样、getdents 单次 ≤64KB/128 项；
+- **调用链定位**：`BW_CALLER`（pc/lr，扩至全部 interesting 路径）、`BW_STACK`（有界 FP 链 ≤7 帧）、
+  `KILL_SITE` 信号寄存器；时间戳为 `cntvct_el0` 周期 + `cntfrq` 暴露，解码器换算 ns；
+- **进程/线程树与代际**：`BW_CLONE_RET`（子/父 pid + flags）、`BW_LIFECYCLE` 标记与代际锚；
+- **防洪水与保现场**：双账本（commit 100 万 / raw 400 万）、per-CPU dedup、信号/退出/clone cap（过滤后计数）、
+  未登记短读 1/256 节流、高水位优先准入（信号/退出/CALLER/STACK/PATH_RET/路径探测优先）、
+  `freeze_on_kill=1` 判死瞬间原子停记保住 KILL 前窗口、按类别 `drop_cls` 计数；
+- **零锁动态入口过滤**：`pid=` / `comm=` / `path=` / `sig=` / `sig_from=` / `sig_to=`、
+  `stage=1|2|3`（不卸载解钩即可按组降级）、`mark=` 窗口标记、`selftest` ABI 自检。
 
 ## 边界
 
-只观测 **syscall 层**，不拦截、不改参数、不伪造返回值。它能回答“扫了哪些路径、读了什么、谁发的信号、调用点在哪”，回答不了“so/VMP 内部哪条指令做的判决”——needle 比较与分支判定在用户态完成，不经过 syscall。判决逻辑需要静态逆向配合。
+只观测 **syscall 层**，不拦截、不改参数、不伪造返回值。能回答「扫了哪些路径与内容、命中/未命中、
+谁发的信号、so 内调用链坐标」，回答不了「so/VMP 内部哪条指令做的 needle 比较与判决」——
+那是用户态 inline hook（stackplz）或脱壳后指令级追踪（KernelTrace）的层。
+32 位 compat 进程默认不在捕获面内（预留 `stage=4`）。
 
 ## 工作方式
 
 ```
-目标 App syscall
-  → KPM hook（只读记录，128B/条）
-  → 内核 ring（4096 条）
-  → 魔法路径 /data/local/tmp/.kpmmondump 读出 events.bin
-  → tools/kpmmon_show.py 解码
-  → 可读事件流 / trace 倒推 / 内容还原
+目标 App syscall → KPM hook（零全局锁，128B/条）
+  → per-CPU ring（8192 条，按 seq 有序归并）
+  → /data/local/tmp/.kpmmondump（消费式，仅 uid 0）
+    /data/local/tmp/.kpmmonpeek（只读快照，uid 0/1000/2000）
+  → tools/kpmmon_show.py / tools/kpmmon.py 解码、差分、--handoff
+  → stackplz --brk / KernelTrace --entry-va 接力定位判决
 ```
-
-内核侧只负责“记”：热路径不做字符串拼装、不做语义还原；fd→路径、needle 标注、`×N` 去重展开、trace 倒推都在用户态解码器完成。
 
 ## 支持内核
 
 | 内核 | 状态 | 说明 |
 | --- | --- | --- |
-| 4.19 | 完整支持 | Mystic 4.19.325（OnePlus 8T）实测基线 |
-| 4.4 | 支持 | 4.4.302（Xiaomi MI 6）实测：`found=27 miss=1 installed=27`；无 `statx`（4.11 才引入），`sys_kcmp` 走 `hook_syscalln(272)` |
-
-4.4 与 4.19 的 `sys_*` / `__arm64_sys_*` 符号差异、pt_regs 取参、`BW_CALLER` / `KILL_SITE` 的帧来源均由 `resolve_sys()` / `sysarg()` 自动处理。
+| 4.19 | 完整支持 | Mystic 4.19.325（OnePlus 8T，`CONFIG_NR_CPUS=8`）实测基线 |
+| 4.4 | 支持 | 4.4.302（Xiaomi MI 6）：`sys_*` 直参、`probe_kernel_read` 兜底、`sys_kcmp` 走 `hook_syscalln(272)`；无 `statx`/`mincore`/`pidfd_send_signal`/`openat2`（自动跳过） |
 
 ## 构建
 
-正式路径是 GitHub Actions：推 `main` 或 `v*` tag 自动构建，也可手动触发。产物 `kpm-monitor.kpm`。
+GitHub Actions 自动构建（`push main` / `v*` tag / `workflow_dispatch`）：
 
 ```bash
 gh workflow run build-kpm.yml
 ```
 
-Release 同时提供 `kpm-monitor.kpm` 与 `tools/kpmmon_show.py`，两者按同一版本配套使用。
+产物 `kpm-monitor.kpm` 与 `tools/*.py` 按同一版本配套发布。本地兜底：
+`make TARGET_COMPILE=aarch64-none-elf- KP_DIR=./KernelPatch`
 
-本地兜底（需自备 `aarch64-none-elf` 交叉链）：
-
-```bash
-make TARGET_COMPILE=aarch64-none-elf- KP_DIR=./KernelPatch
-```
-
-## 加载
+## 加载 / 卸载
 
 ```bash
 K=/data/adb/modules/KPatch-Next/bin/kpatch
 $K kpm load /data/local/tmp/kpm-monitor.kpm
-$K kpm list
+$K kpm ctl0 kpm-monitor selftest     # 先验 ABI/符号/CPU 数/cntfrq
+$K kpm unload kpm-monitor            # 逐项解钩 + 等排空 + 释放动态 ring
 ```
 
-重启后需重新加载（或配置开机自启）。卸载：
+禁止开机自启；加载前核对版本串 `version=6.0.0`，v5.7.1 回退包见备份目录。
 
-```bash
-$K kpm unload kpm-monitor
-```
-
-## 采集
+## 控制（ctl0，stdout 为 ok，诊断在 dmesg）
 
 ```bash
 K=/data/adb/modules/KPatch-Next/bin/kpatch
-
-$K kpm ctl0 kpm-monitor clear          # 清空 ring 与计数
-$K kpm ctl0 kpm-monitor uid=10196      # 只监控目标 uid
-$K kpm ctl0 kpm-monitor status         # seq / drops / target / 双账本 / 采样计数
-$K kpm ctl0 kpm-monitor off            # 手动静默
+$K kpm ctl0 kpm-monitor clear                # 清 ring / fuse / freeze / fd 表
+$K kpm ctl0 kpm-monitor uid=10196            # 布防目标 uid
+$K kpm ctl0 kpm-monitor pid=12345             # 按 tgid 过滤
+$K kpm ctl0 kpm-monitor path=/proc/self/maps  # 路径白名单（最多 16 条，path=- 清）
+$K kpm ctl0 kpm-monitor sig_from=0 sig_to=12345 sig=9   # SignalTracer 式信号三轴
+$K kpm ctl0 kpm-monitor stage=7              # 1=core 2=proc 4=extra（不重挂 hook）
+$K kpm ctl0 kpm-monitor freeze_on_kill=1     # 判死瞬间停记、锁住 KILL 前窗口
+$K kpm ctl0 kpm-monitor mark=before_cloak    # 抹前/抹后窗口标记
+$K kpm ctl0 kpm-monitor status               # cpus/per_cpu/cntfrq/stage/freeze/drop_cls/sr
+$K kpm ctl0 kpm-monitor off                  # 回静默
 ```
 
-导出：
+## 导出与解码
 
 ```bash
 adb shell 'touch /data/local/tmp/.kpmmondump; cat /data/local/tmp/.kpmmondump > /sdcard/Download/events.bin'
 adb pull /sdcard/Download/events.bin .
+python3 tools/kpmmon_show.py events.bin --summary --handoff --maps tombstone.txt
+python3 tools/kpmmon_show.py before.bin after.bin --summary-diff --report
+python3 tools/kpmmon.py arm --serial <SERIAL> --uid <UID>
+python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 ```
 
-魔法路径只认绝对路径 `/data/local/tmp/.kpmmondump`，且仅 uid `0/1000/2000` 可读出。
-
-## 解码
-
-```bash
-python3 tools/kpmmon_show.py events.bin all            # 全部事件
-python3 tools/kpmmon_show.py events.bin sig            # 信号/退出（默认）
-python3 tools/kpmmon_show.py events.bin path           # 路径/fd/网络
-python3 tools/kpmmon_show.py events.bin proc           # PROC_READ / DIRENT / PTRACE_RET
-python3 tools/kpmmon_show.py events.bin read           # 短读采样拼串
-python3 tools/kpmmon_show.py events.bin trace          # 崩溃/退出前 30 个节点
-python3 tools/kpmmon_show.py events.bin trace 10196 30 CLOSE
-```
-
-`trace` 的目标可以是事件类型名、路径/comm 子串或 `seq=N`；输出会标出同 pid 的上下文节点。解码器自动识别 64B / 128B 事件格式。
+`--cntfrq` 将 `cntvct` 周期换算 ns，`--t0` 对齐墙钟；`--summary-diff` 验证抹前/抹后检测项与 KILL 是否消失；
+`--handoff` 直接给出 `stackplz --brk '<so>+0x<off>'` / `ktrace trace --entry-va` 命令。
 
 ## 事件
 
-每条事件 128B（小端）：
-
-```
-u64 ts | u32 uid | u32 pid | u32 seq | u16 type | u16 n | char comm[16] | u8 data[88]
-```
+128B 定长（小端）：`u64 ts(cntvct) | u32 uid | u32 pid | u32 seq | u16 type | u16 n | char comm[16] | char data[88]`
 
 | 类型 | 内容 |
 | --- | --- |
-| 1–17 | 路径、生命周期、socket、clone、close、exit |
-| 18–25 | connect / sendto / getdents / read / statx |
-| 26–29 | 短读采样、PROC_READ、DIRENT、PTRACE_RET |
-| 30–36 | PATH_RET、CLONE_THREAD、SIGACTION、SIGALTSTACK、SCHEDAFF、PREAD、PREAD_SAMPLE |
-| 37–39 | PRCTL、PERSONALITY、KCMP |
-| 40 | CALLER（pc/lr） |
+| 1–24 | 路径、生命周期、socket、clone、ptrace、kill 家族、exit、read/connect/getdents/statx 等 |
+| 25–36 | MAPS_SAMPLE / READ_SAMPLE / PROC_READ / DIRENT / PTRACE_RET / PATH_RET / CLONE_THREAD / SIGACTION / SIGALTSTACK / SCHEDAFF / PREAD / PREAD_SAMPLE |
+| 37–39 | PRCTL / PERSONALITY / KCMP |
+| 40 | CALLER（tag/pc/lr/path） |
+| 41 | STACK（tag/pid/pc/lr + ≤7 帧 FP 链） |
+| 42 | CLONE_RET（子 pid/父 pid/flags） |
+| 43 | MINCORE（addr/len） |
+| 44 | PIDFD_SIGNAL（pidfd/sig/flags） |
 
-完全相同的连续事件合并为 `×N`；ring 满时丢最旧条目并累加 `drops`。
+全局 `seq` 单调；完全相同的连续事件合并 `×N`；满载丢新并计入 `drops` / `prio_drop` / `drop_cls`。
 
 ## 已知限制
 
-- fd→路径表只覆盖模块加载之后 `openat` 打开的 fd，加载前已打开的老 fd 路径为空。
-- 内容采样有独立上限（MAPS/PROC 512 块、PREAD 256 块），用于防止挤爆 ring。
-- 信号类事件绕过 uid 门控，但有入口限流；极端洪水下信号证据可能被截断。
-- 用户态 so 内部的判决逻辑不可见，需配合静态分析。
+- fd→路径表只覆盖模块加载后 `openat` 打开的 fd（cold-start 布防可覆盖；4096 槽 + 淘汰）；
+- 内容采样有独立上限，且不读全量用户 buffer（v5.6 已证伪 needle 采样）；
+- 信号/退出类绕过 uid 门控但受 cap/优先准入约束；极端洪水仍可能截断；
+- 32 位 compat 与 so/VMP 内部判决逻辑不在当前捕获面内。
 
 ## 版本
 
-当前 **v5.7.1**（2026-12-02）：4.4 内核适配回合 main，`BW_CALLER` / `KILL_SITE` 在 4.4 走 `_task_pt_reg`，4.19 保持原路径。
-
-完整版本历史见 [CHANGELOG.md](CHANGELOG.md)。
+当前 **v6.0.0**（2026-12-30）：per-CPU 无锁 ring + drop-new、动态 CPU 数、cntvct 时间戳、
+零锁入口过滤与 stage/freeze/peek、FP 栈回溯、CLONE_RET、mincore/pidfd/openat2、语义报告与指纹 JSON。
+历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
 ```
 src/main.c              KPM 入口（KPM_INIT / KPM_CTL0 / KPM_EXIT）
-src/watch.c             hook、环形缓冲、fd→路径表、读取通道
-src/include/watch.h     对外接口
-tools/kpmmon_show.py    事件解码器
+src/watch.c             hook、fd/rs 表、ctl0、读取通道
+src/ring.c              per-CPU 无锁 ring、dedup、双账本、cap、freeze
+src/filter.c            零锁动态入口过滤
+src/include/            watch.h / bw_ring.h / bw_filter.h
+tools/                  kpmmon_show.py / kpmmon.py / test_kpmmon.py / fixtures/
 KernelPatch/            编译所需头文件快照（不要修改）
 .github/workflows/      build-kpm.yml
 ```

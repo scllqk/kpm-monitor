@@ -2,6 +2,28 @@
 
 kpm-monitor 版本历史。当前版本见 README。
 
+> **当前版本 v6.0.0（2026-12-30，分支 `perf-percpu-ring`）**：per-CPU 无锁 ring + drop-new、
+> 动态 CPU 数、cntvct 时间戳、零锁入口过滤、freeze_on_kill/peek、FP 栈与进程树。
+> 128B 线格式与全局单调 seq 保持不变。v5.7.1 为上一稳定版（回退包见备份目录）。
+
+- 6.0.0（2026-12-30，**稳定性底座 + 对抗取证功能升级**）：① **架构**（参考 ftrace producer-consumer、
+  BPF ringbuf、KernelTrace `ring.c`/`kapi.c`、stackplz 前置过滤、Perfetto 有界批次）：删除全局
+  `bw_lock`，改为 per-CPU 原子预留 + `committed` 两段发布，总预算固定 8192 条按 `nr_cpu_ids`
+  动态 `vzalloc`（失败减半，4.4 静态兜底）；满载 **drop-new**（写者不推进 tail，消除可抢占同核写者
+  覆盖在途槽的串写），高水位优先准入保护信号/退出/调用链；fd/rs 表改 32 条 striped 锁，
+  `nofault_read` 移出锁内；fd 表 1024→4096 + 淘汰计数；getdents 单次 ≤64KB/128 项。
+  ② **控制面**：零锁动态 `pid=/comm=/path=/sig=/sig_from=/sig_to=`、`stage=1|2|3`、
+  `freeze_on_kill=1`（判死瞬间停记）、`mark=`、`selftest`；`.kpmmondump` 仅 uid 0 消费，
+  新增 `.kpmmonpeek` 只读快照（uid 0/1000/2000），drain 批次 ≤4096 条；`ch_fds` 加 `generation`；
+  卸载/清空的 active_put/active_drain/reset_busy 协议与动态 ring 释放。
+  ③ **功能**：`ts` 改 `cntvct_el0` + 暴露 `cntfrq`；4.19 `__arm64_sys_*` 按 1 参 hook；
+  新增 `BW_STACK`(41，≤7 帧 FP 链)、`BW_CLONE_RET`(42)、`BW_MINCORE`(43)、
+  `BW_PIDFD_SIGNAL`(44)、`openat2`/`mincore`/`pidfd_send_signal` hook；CALLER 扩至全部
+  interesting 路径；PATH_RET 补失败 openat；工具增多文件 seq 合并、`--maps`/`--handoff`/
+  `--summary-diff`/`--report`/指纹 JSON/宿主机 `tools/kpmmon.py` 薄 CLI。
+  ④ **验证**：GitHub Actions CI 全绿（U 符号白名单 + `version=6.0.0`/`v6.0.0-init ts=cntvct`/
+  `v6.0.0-selftest` 双向断言），本机解码器合成夹具自测 33/33；真机双边验收待设备在线。
+
 > **v5.6.0–v5.6.3 已废弃并回滚（2026-11-26）**：这四版尝试"needle 过滤式稀疏采样"——想在 KPM 层读出壳读到的字节内容。真机结论：(1) 恒丰逐字节读、单次 ret=1，采样累加凑不满 64B，真实场景 `scans=0`，目标未达成；(2) v5.6.3 把 `strncpy_from_user_nofault` 放进 `bw_lock_a()` 自旋锁内调用，原子上下文触发软锁死，设备卡死重启。根因是"壳读到的字节有何意义"属观测层次天花板——needle 比较在 so/VMP 内部完成、不经 syscall，KPM 看不见；判决证据应走静态逆向，非内核采样。当前版本 **v5.7.1**（纯只读监视器，main 线含 BW_CALLER + 4.4 适配），仓库/release/设备一致。
 
 - 5.7.1（2026-12-02，**4.4 内核适配回合 main**）：① `BW_CALLER` / `KILL_SITE` 在 4.4 改走 KP `_task_pt_reg(current)`（`sys_*` 直参无 pt_regs 槽），`x8==syscall nr` + pc/sp/pstate 校验；4.19 的 `regs_mode=1` 分支保持原语句（`fargs->arg0` + 原偏移）。② 4.4 的 `sys_kcmp` 是 8 字节 weak stub（紧邻 `copy_namespaces`，间距 0x8），`hook_wrap` 的 16B trampoline 会写穿导致首个 fork/clone oops；4.4 改挂 `hook_syscalln(272)`，4.19 仍 `hook_wrap`。③ 4.4 实测 `found=27 miss=1 installed=27`，BW_CALLER pc/lr→libc、KILL pc→libc/lr→sh/fp/sp→stack。
