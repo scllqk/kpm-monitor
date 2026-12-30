@@ -45,7 +45,7 @@ jobs:
           aarch64-none-elf-nm kpm-monitor.kpm | grep -q "bbw_install"
           echo "--- undefined symbols (resolved by KP at load) ---"
           aarch64-none-elf-nm kpm-monitor.kpm | grep ' U ' || true
-          ALLOW="compat_copy_to_user compat_strncpy_from_user hook_wrap kallsyms_lookup_name kf_strlen printk sp_el0_is_current sp_el0_is_thread_info task_in_thread_info_offset thread_info_in_task thread_size unhook _task_pt_reg hook_syscalln unhook_syscalln sys_call_table"
+          ALLOW="compat_copy_to_user compat_strncpy_from_user hook_wrap kallsyms_lookup_name kf_strlen printk sp_el0_is_current sp_el0_is_thread_info task_in_thread_info_offset thread_info_in_task thread_size unhook _task_pt_reg hook_syscalln unhook_syscalln"
           aarch64-none-elf-nm kpm-monitor.kpm | awk '$1=="U" {print $2}' | sort -u > /tmp/bbw-u.txt
           while read -r s; do
             case " $ALLOW " in
