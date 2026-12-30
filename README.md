@@ -1,12 +1,12 @@
-# kpm-monitor v6.0.0
+# kpm-monitor v6.0.15
 
 KernelPatch / APatch 内核态 **App syscall 只读监视器**，面向壳反调试对抗取证。
 记录目标 App 的路径/fd/网络/信号/退出/反调试类 syscall 与用户态调用链，事件经
 **per-CPU 无锁环形缓冲**由魔法路径导出，用户态解码器还原事件流、检测链与抹前/抹后差分。
 
-## 能力（v6.0.0）
+## 能力（v6.0.15）
 
-- **31 个 syscall hook**（28 个原有 + `mincore` / `pidfd_send_signal` / `openat2`），默认全静默；
+- **30 个可用 syscall hook**（31 条含本内核不存在的 `openat2` 自动 optional 跳过；含 `mincore` / `pidfd_send_signal`），默认全静默；
   4.19 `__arm64_sys_*(const struct pt_regs *)` 按真实 1 参签名挂钩，4.4 `sys_*` 直参；
 - **per-CPU 无锁 ring**：总预算固定 8192 条（按 `nr_cpu_ids` 动态 `vzalloc`，无 vzalloc 时静态兜底）；
   原子预留 + 每槽 `committed` 两段发布；满载 **drop-new**（写者永不推进 tail），无全局自旋锁；
@@ -66,7 +66,7 @@ $K kpm ctl0 kpm-monitor selftest     # 先验 ABI/符号/CPU 数/cntfrq
 $K kpm unload kpm-monitor            # 逐项解钩 + 等排空 + 释放动态 ring
 ```
 
-禁止开机自启；加载前核对版本串 `version=6.0.0`，v5.7.1 回退包见备份目录。
+禁止开机自启；加载前核对版本串 `version=6.0.15`，v5.7.1 回退包见备份目录。
 
 ## 控制（ctl0，stdout 为 ok，诊断在 dmesg）
 
@@ -124,9 +124,11 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 
 ## 版本
 
-当前 **v6.0.4**（2026-12-30）：保留 v6.0.1 的真机修复与 optional `openat2` 跳过、
-SP 扫描栈兜底；**回退 v6.0.2 的 8192/CPU 大 ring**（8.9MB vzalloc 在 8T/KP 卸载时触发
-内核 panic），恢复实测稳定的 1024/CPU（1.1MB）。已知取舍：热点 CPU 持续洪水会 drop-new。
+当前 **v6.0.15**（2026-12-30）：8T/Mystic 4.19 真机全功能测试 79/79 PASS（加载/卸载、事件覆盖、
+过滤/stage、peek/dump、freeze、单核/多核洪泛 drop-new 与 seq 严格排序、真实 App STACK 7 帧、
+解码器与 kpmmon.py）。修掉 v6.0.5–6.0.14 的加载 usercopy 参数序、卸载 NULL 解引用、
+prctl cap 位置、drops 计数、personality 符号、drain seq 倒序问题。已知取舍：热点 CPU 持续洪水会 drop-new；
+本内核 `kcmp` 因 CONFIG_CHECKPOINT_RESTORE=n 返回 ENOSYS（hook 可触发但无实际语义）。
 历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
@@ -138,6 +140,7 @@ src/ring.c              per-CPU 无锁 ring、dedup、双账本、cap、freeze
 src/filter.c            零锁动态入口过滤
 src/include/            watch.h / bw_ring.h / bw_filter.h
 tools/                  kpmmon_show.py / kpmmon.py / test_kpmmon.py / fixtures/
+tests/syscall_probe.c   静态 aarch64 syscall 触发探针（覆盖 prctl/personality/ptrace/mincore/kcmp/pidfd/sigqueue/tkill/tgkill/statx/sendto）
 KernelPatch/            编译所需头文件快照（不要修改）
 .github/workflows/      build-kpm.yml
 ```

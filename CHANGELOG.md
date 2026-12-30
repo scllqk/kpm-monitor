@@ -2,12 +2,43 @@
 
 kpm-monitor 版本历史。当前版本见 README。
 
-> **当前版本 v6.0.10（2026-12-30，分支 `perf-percpu-ring`）**：8T/Mystic 4.19 真机实测通过
-> （load 30/30 → selftest → arm/dump 出 STACK 6~7 帧与 CONNECT sockaddr → unload rc=0；
-> 连续 load/unload 两次 rc=0、无 Oops）。根因两条已实锤：v6.0.5–6.0.8 加载死机 =
-> `bpf_copy_from_user` 参数顺序写反触发 usercopy_abort BUG；v6.0.9 卸载死机 =
-> `bbw_uninstall` 在 `bw_ring_shutdown()` 释放/置空 `g_hdr` 后打印 head/drops → NULL 解引用。
-> 未配置任何开机自启。v5.7.1 为上一稳定版（回退包见备份目录）。
+> **当前版本 v6.0.15（2026-12-30，分支 `perf-percpu-ring`）**：8T/Mystic 4.19 真机全功能测试
+> **79/79 PASS**（tools/e2e_v6015.py：加载/ABI/30 hook、selftest、ctl0 控制面、uid/pid/comm/path/
+> sig 过滤、stage 1/3/7、peek/dump/ACL、11 类事件逐项触发（含 syscall_probe 触达 personality/
+> ptrace/mincore/kcmp/pidfd/sigqueue/tkill/tgkill/prctl/statx/sendto）、freeze_on_kill、单核与
+> 多核洪泛 drop-new、真实 App 启动 STACK 7 帧、解码器 9 种模式、kpmmon.py 全部子命令、
+> 卸载 rc=0 无 Oops）；另行 5 轮 4 核 pin 洪泛 seq 乱序 0 次。未配置任何开机自启。
+
+- 6.0.15（2026-12-30，**修多核并发下 drain seq 倒序**）：`bw_reserve_seq` 在本核 IRQ 关闭的
+  极小临界区内同时取全局 seq 和预留 per-CPU 槽，保证同核槽序 == seq 序；配合 6.0.14 的
+  uncommitted 槽有界等待。之前同核两写者可交错成「槽0=seq5、槽1=seq4」，drain 输出 5,4。
+  5 轮 4 核 `taskset` pin 洪泛（每轮 1024 事件 + ~3000 drops）inversions=0。CI `52745173991`。
+
+- 6.0.14（2026-12-30）：drain 遇到未提交槽不再跳过（会越过更旧 seq 先吐新 seq），改为有界
+  yield 等提交、仍未提交则本轮停止，保持严格 seq 顺序。CI `52744545945`；真机 79/79 PASS。
+
+- 6.0.13（2026-12-30，**修 personality 事件永不触发**）：arm64 4.19 `sys_call_table[92]` 指向
+  `__arm64_sys_arm64_personality`（`arch/arm64/kernel/sys.c:60` 宏别名），通用
+  `__arm64_sys_personality` 不在表里；`resolve_sys` 在 regs_mode 下优先解析真实入口。
+  syscall_probe 实测 PERSON 事件出现。CI `52743978663`。
+
+- 6.0.12（2026-12-30，**修 prctl/personality/kcmp 事件被全系统噪声吞掉**）：三类新事件共用
+  256 cap 原挂在 `on_prctl/on_personality/on_kcmp` 回调入口（uid/filter 之前）；bionic 每个
+  进程 ~150 次 `PR_SET_VMA` prctl 会瞬间烧空配额，目标进程的 PRCTL/PERSONALITY/KCMP 全部
+  静默丢失。改为在 `bw_evt_put` 的 uid + filter 之后统一计数（与 CALLER/STACK/PATH_RET 一致）。
+  同时修 kpmmon.py `status_text` 在 >200 条 KPMMON 行后取不到版本串导致 `--meta` 记
+  `kpm=unknown`（附加抓 `kpm-monitor v*` init 行）。CI `52742077330`。
+
+- 6.0.11（2026-12-30，**修 drops 计数恒 0**）：`bw_account_drop` 只加 `fusedrop/drop_cls/prio_drop`，
+  漏了 per-CPU `h->drops`，导致 status `drops=` 与 drain `drops_out` 恒 0；补 `g_hdr[cur_cpu].drops++`。
+  真机洪泛 1024 槽 + 642838 drops，`drops == fusedrop`。CI `52739002790`。
+
+- 6.0.5–6.0.10（2026-12-30，**死机根因排查与修复**）：6.0.9 修加载死机真根因
+  `bpf_copy_from_user(dst, size, src)` 参数顺序（此前按 `(dst, src, len)` 传入用户指针当 size，
+  `usercopy_abort` BUG → `panic_on_oops=1` 直接 panic）；6.0.10 修卸载死机真根因
+  `bbw_uninstall` 在 `bw_ring_shutdown()` 释放/置空 `g_hdr` 后仍打印 `bw_ring_head_total/drops_total`
+  → NULL 解引用 Oops，并加 `active_put`/`ring_off` seq_cst 配对防 shutdown 竞态。
+  详细数据见后续条目。
 
 - 6.0.10（2026-12-30，**修卸载 NULL 解引用 + 竞态加固**）：`bbw_uninstall` 先快照
   `seq/head/drops` 再 `bw_ring_shutdown()`；`bw_ring_head_total/drops_total` 加空指针守卫；
