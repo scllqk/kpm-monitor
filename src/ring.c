@@ -114,10 +114,9 @@ void bw_ring_init(void) {
     g_vzalloc_p = (void *(*)(unsigned long))resolve_vzalloc();
     g_vfree_p = (void (*)(const void *))kallsyms_lookup_name("vfree");
 
-    /* fixed 8192 total event budget, power-of-two per CPU */
-    bw_u32_t per = BW_TOTAL_EVT / nr;
-    bw_u32_t p2 = BW_MIN_PER_CPU;
-    while (p2 * 2u <= per && p2 < BW_MAX_PER_CPU) p2 *= 2u;
+    /* v6.0.2: 8192 slots/CPU (8 CPUs -> 65536 events ~= 8.9MB vzalloc),
+     * eliminates hot-CPU drop-new under sustained flood; halve on alloc failure. */
+    bw_u32_t p2 = BW_PER_CPU_DEFAULT;
     g_per_cpu = p2;
 
     g_dynamic = 0;

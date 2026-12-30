@@ -111,11 +111,13 @@ def decode_value(typ, d):
         tag, spid = struct.unpack_from("<iI", d)
         pc, lr = struct.unpack_from("<QQ", d, 8)
         cnt = d[80] if len(d) > 80 else 0
+        mode = d[81] if len(d) > 81 else 0   # 0=fp-chain, 1=sp-scan fallback
         frames = struct.unpack_from("<7Q", d, 24)[:min(cnt, 7)]
         nm = CALLER_TAGS.get(tag, str(tag))
         fr = ",".join(f"0x{x:x}" for x in frames)
+        src = "sp-scan" if mode else "fp"
         return (f"stack={nm}({tag}) pid={spid} pc=0x{pc:x} lr=0x{lr:x} "
-                f"count={cnt} frames=[{fr}]")
+                f"mode={src} count={cnt} frames=[{fr}]")
     if typ == 42:  # CLONE_RET(v6.0): child_pid(4)@0|parent_pid(4)@4|flags(8)@8
         child, parent = struct.unpack_from("<ii", d)
         flags = struct.unpack_from("<Q", d, 8)[0]

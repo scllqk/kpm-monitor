@@ -329,7 +329,7 @@ def main():
         check(len(raw) % 128 == 0, f"{name} 是 128B 整数倍 ({len(raw)//128} 条)")
     rc, out, _ = run(SHOW, V6, "all")
     check(rc == 0
-          and "stack=FACCESS(3) pid=4101 pc=0x7a001234 lr=0x7b000100 count=3 frames=[0x7a002345,0x7b000200,0x7a003000]" in out
+          and "stack=FACCESS(3) pid=4101 pc=0x7a001234 lr=0x7b000100 mode=fp count=3 frames=[0x7a002345,0x7b000200,0x7a003000]" in out
           and "child=4101 parent=4100 flags=0x1200000 (CLONE_PROC)" in out
           and "child=4102 parent=4101 flags=0x10000 (CLONE_THREAD)" in out
           and "addr=0x7a000000 len=8192(0x2000)" in out

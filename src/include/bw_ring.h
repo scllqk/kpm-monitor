@@ -23,7 +23,8 @@ typedef unsigned char  bw_u8_t;
 #define BW_TOTAL_EVT    8192u       /* fixed total event budget */
 #define BW_MAX_CPUS     32u
 #define BW_MIN_PER_CPU  256u
-#define BW_MAX_PER_CPU  2048u
+#define BW_MAX_PER_CPU  8192u
+#define BW_PER_CPU_DEFAULT 8192u
 #define BW_DEDUP_SLOTS  64
 
 #define BW_ARM_MAX_COMMIT 1000000u

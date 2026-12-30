@@ -683,10 +683,19 @@ static ulong_t pt_regs_44(int nr) {
 #define NR_SIGQUEUEINFO 138
 #define NR_TGSIGQUEUEINFO 240
 
-/* F1: bounded user FP-chain unwind (Mystic ptrace.h: fp=x29@0xE8, lr=x30@0xF0).
- * read outside any lock via nofault; <=8 frames; strict user-range + monotonic check. */
+/* F1: bounded user call-chain, FP-chain first then bounded SP-scan fallback
+ * (user space often builds with -fomit-frame-pointer, leaving FP chain empty).
+ * All user reads are nofault, outside any lock; <=7 frames; marked in d[81]. */
+#define BW_STACK_CAP 256u
 static ulong_t dbg_stack_cap = 0;
-static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, u32_t pid) {
+static int stack_code_like(ulong_t c, ulong_t pc, ulong_t sp) {
+    if (c < 0x10000UL || c >= 0x800000000000UL) return 0;
+    if ((c & 3UL) != 0) return 0;                    /* aarch64 instructions are 4B aligned */
+    if ((c >> 40) != (pc >> 40)) return 0;           /* same user VA region as pc */
+    ulong_t diff = c > sp ? c - sp : sp - c;
+    return diff > 0x200000UL;                        /* exclude stack/heap-near pointers */
+}
+static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t sp, u32_t pid) {
     if (!nofault_read_p) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
@@ -700,12 +709,36 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, u32_t p
         ulong_t pair[2];
         if (nofault_read_p(pair, (const void *)cur, 16) != 0) break;
         ulong_t next_fp = pair[0], ret_pc = pair[1];
-        *(ulong_t *)&d[24 + n * 8] = ret_pc;
-        n++;
+        if (stack_code_like(ret_pc, pc, sp)) {
+            *(ulong_t *)&d[24 + n * 8] = ret_pc;
+            n++;
+        }
         if (!next_fp || next_fp <= cur || next_fp >= 0x800000000000UL) break;
         cur = next_fp;
     }
-    d[80] = (char)n;   /* frame count (<=7), payload bound 88 */
+    int mode = 0;   /* 0 = FP chain */
+    if (n == 0 && sp >= 0x10000UL && sp < 0x800000000000UL) {
+        /* fallback: scan 512B of user stack in 64B nofault chunks for code-like return addresses */
+        mode = 1;
+        ulong_t words[64 / 8];
+        for (int blk = 0; blk < 8 && n < 7; blk++) {
+            if (nofault_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
+            for (int w = 0; w < 8 && n < 7; w++) {
+                ulong_t c = words[w];
+                if (!stack_code_like(c, pc, sp)) continue;
+                if (c == pc || c == lr) continue;
+                int dup = 0;
+                for (int j = 0; j < n; j++) {
+                    ulong_t prev;
+                    for (int z = 0; z < 8; z++) ((char *)&prev)[z] = d[24 + j * 8 + z];
+                    if (prev == c) { dup = 1; break; }
+                }
+                if (!dup) { *(ulong_t *)&d[24 + n * 8] = c; n++; }
+            }
+        }
+    }
+    d[80] = (char)n;    /* frame count (<=7) */
+    d[81] = (char)mode; /* 0=fp-chain, 1=sp-scan fallback */
     dbg_stack_cap++;
     emit(BW_STACK, d, PAYLOAD);
 }
@@ -732,7 +765,7 @@ static void caller_evt(int tag, const char *path, void *f, int nr) {
     for (int i = 0; path && path[i] && k < PAYLOAD - 1; i++) d[k++] = path[i];
     dbg_caller_cap++;
     emit(BW_CALLER, d, PAYLOAD);
-    fp_stack_emit(tag, pc, lr, fp, getpid_p ? (u32_t)getpid_p() : 0);
+    fp_stack_emit(tag, pc, lr, fp, *(ulong_t *)((char *)regs + 0xF8), getpid_p ? (u32_t)getpid_p() : 0);
 }
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
@@ -1356,7 +1389,7 @@ static void sig_evt(u16_t type, long pid, long tid, ulong_t sig, struct kill_sit
     /* v5.2: 信号类绕过 uid 门控(全 uid 记)，是洪水大头。前 256 条完整保留
      * (谁杀了目标/自杀信号的证据)，超额重复脉冲在入口就丢，不进锁+hash。 */
     emit(type, d, 44);   /* v5.5.4: pc/lr/fp/sp 四寄存器 (12+32=44B) */
-    fp_stack_emit(type, k.pc, k.lr, k.fp, getpid_p ? (u32_t)getpid_p() : 0);
+    fp_stack_emit(type, k.pc, k.lr, k.fp, k.sp, getpid_p ? (u32_t)getpid_p() : 0);
 }
 static void on_kill(hook_fargs2_t *a, void *ud) { (void)ud; sig_evt(BW_KILL, (long)sysarg(a, 0), 0, sysarg(a, 1), kill_regs(a, NR_KILL)); }
 static void on_tgkill(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_TGKILL, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGKILL)); }
@@ -1371,7 +1404,7 @@ static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_S
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
-struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; };
+struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; int optional; };
 static struct hook_ent ents[] = {
     {"sys_openat", 4, on_openat, on_openat_after, 0, 0},
     {"sys_read", 3, on_read, on_read_after, 0, 0},
@@ -1403,7 +1436,8 @@ static struct hook_ent ents[] = {
     /* F5: mincore / pidfd_send_signal / openat2 (all present in Mystic 4.19 unistd.h) */
     {"sys_mincore", 3, on_mincore, 0, 0, 0, 232},
     {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424},
-    {"sys_openat2", 6, on_openat, 0, 0, 0, 437},
+    /* openat2 是 5.6+ syscall；4.19/Mystic 内核不存在，标记为 optional 跳过而非误报 fail */
+    {"sys_openat2", 6, on_openat, 0, 0, 0, 437, 1},
     /* v5.7.1 4.4: sys_kcmp 8B weak stub -> syscall table hook (fp nr=272) */
     {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272},
 };
@@ -1475,7 +1509,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     nofault_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.1-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.2-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1536,7 +1570,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             nofault_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1544,7 +1578,13 @@ void bbw_install(void) {
 
     for (unsigned int i = 0; i < ENT_N; i++) {
         ents[i].addr = resolve_sys(ents[i].sym);
-        if (!ents[i].addr) { pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue; }
+        if (!ents[i].addr) {
+            if (ents[i].optional) {
+                pr_info("[KPMMON] skip optional %s (absent in this kernel)", ents[i].sym);
+                continue;
+            }
+            pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue;
+        }
         found++;
         hook_err_t err;
         if (!regs_mode && ents[i].fp_nr) {
@@ -1563,7 +1603,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.1-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.2-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1578,7 +1618,7 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.1 exit seq=%u head=%lu drops=%lu",
+    pr_info("[KPMMON] v6.0.2 exit seq=%u head=%lu drops=%lu",
             bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
     bw_ring_shutdown();
 }
