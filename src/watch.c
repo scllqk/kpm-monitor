@@ -84,6 +84,8 @@
 #include <bw_ring.h>
 #include <bw_filter.h>
 
+extern unsigned long *sys_call_table;   /* KP_EXPORT_SYMBOL(sys_call_table) */
+
 typedef unsigned long ulong_t;
 typedef unsigned short u16_t;
 typedef unsigned int u32_t;
@@ -1631,12 +1633,14 @@ void bbw_install(void) {
 
     /* v6.0.16: 读 sys_call_table 与 ni_syscall，精确区分「本内核没实现该 syscall」
      * 与「模块解析/hook 失败」；对指向 ni_syscall 的表项不安装 hook，日志给实因。 */
-    void **sct = regs_mode ? (void **)kallsyms_lookup_name("sys_call_table") : 0;
+    unsigned long *sct = regs_mode ? sys_call_table : 0;
     void *ni_addr = (void *)kallsyms_lookup_name("__arm64_sys_ni_syscall");
     if (!ni_addr) ni_addr = (void *)kallsyms_lookup_name("sys_ni_syscall");
+    pr_info("[KPMMON] syscall table=%lx ni=%lx sct437=%lx",
+            (ulong_t)sct, (ulong_t)ni_addr, sct ? sct[437] : 0);
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (sct && ni_addr && ents[i].nr >= 0 && ents[i].nr < 512 &&
-            sct[ents[i].nr] == ni_addr) {
+            sct[ents[i].nr] == (unsigned long)ni_addr) {
             pr_info("[KPMMON] skip unsupported %s nr=%d (sys_ni_syscall, kernel config)",
                     ents[i].sym, ents[i].nr);
             continue;
