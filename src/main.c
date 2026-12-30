@@ -13,14 +13,14 @@
 #include "watch.h"
 
 KPM_NAME("kpm-monitor");
-KPM_VERSION("6.0.5");
+KPM_VERSION("6.0.6");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("ScllQk");
 KPM_DESCRIPTION("App syscall 只读监视器：per-CPU 无锁 ring、内核入口过滤、路径/fd/网络/信号事件、崩溃倒推");
 
 static long kpm_init(const char *args, const char *event,
                      void *__user reserved) {
-    pr_info("kpm-monitor v6.0.5 init");
+    pr_info("kpm-monitor v6.0.6 init");
     bbw_install();
     return 0;
 }

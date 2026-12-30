@@ -1406,44 +1406,103 @@ static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_S
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
-struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; int optional; };
+struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; int optional; int nr; };
 static struct hook_ent ents[] = {
-    {"sys_openat", 4, on_openat, on_openat_after, 0, 0},
-    {"sys_read", 3, on_read, on_read_after, 0, 0},
-    {"sys_close", 1, on_close, 0, 0, 0},
-    {"sys_exit", 1, on_exit, 0, 0, 0},
-    {"sys_statx", 5, on_statx, path_ret_after, 0, 0},
-    {"sys_connect", 3, on_connect, 0, 0, 0},
-    {"sys_sendto", 6, on_sendto, 0, 0, 0},
-    {"sys_getdents64", 3, on_getdents, on_getdents_after, 0, 0},
-    {"sys_readlinkat", 4, on_readlinkat, path_ret_after, 0, 0},
-    {"sys_faccessat", 3, on_faccessat, path_ret_after, 0, 0},
-    {"sys_newfstatat", 4, on_fstatat, path_ret_after, 0, 0},
-    {"sys_execve", 3, on_execve, 0, 0},
-    {"sys_socket", 3, on_socket, 0, 0},
-    {"sys_clone", 5, on_clone, on_clone_after, 0, 0},
-    {"sys_ptrace", 4, on_ptrace, on_ptrace_after, 0, 0},
-    {"sys_kill", 2, on_kill, 0, 0},
-    {"sys_tgkill", 3, on_tgkill, 0, 0},
-    {"sys_tkill", 2, on_tkill, 0, 0},
-    {"sys_exit_group", 1, on_exit_group, 0, 0, 0},
-    {"sys_rt_sigqueueinfo", 3, on_sigqueueinfo, 0, 0},
-    {"sys_rt_tgsigqueueinfo", 4, on_tgsigqueueinfo, 0, 0},
-    {"sys_rt_sigaction", 4, on_sigaction, 0, 0, 0},
-    {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0},
-    {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0},
-    {"sys_pread64", 4, on_pread, on_pread_after, 0, 0},
-    {"sys_prctl", 5, on_prctl, 0, 0, 0},
-    {"sys_personality", 1, on_personality, 0, 0, 0},
-    /* F5: mincore / pidfd_send_signal / openat2 (all present in Mystic 4.19 unistd.h) */
-    {"sys_mincore", 3, on_mincore, 0, 0, 0, 232},
-    {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424},
-    /* openat2 是 5.6+ syscall；4.19/Mystic 内核不存在，标记为 optional 跳过而非误报 fail */
-    {"sys_openat2", 6, on_openat, 0, 0, 0, 437, 1},
-    /* v5.7.1 4.4: sys_kcmp 8B weak stub -> syscall table hook (fp nr=272) */
-    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272},
+    {"sys_openat", 4, on_openat, on_openat_after, 0, 0, 0, 0, 56},
+    {"sys_read", 3, on_read, on_read_after, 0, 0, 0, 0, 63},
+    {"sys_close", 1, on_close, 0, 0, 0, 0, 0, 57},
+    {"sys_exit", 1, on_exit, 0, 0, 0, 0, 0, 93},
+    {"sys_statx", 5, on_statx, path_ret_after, 0, 0, 0, 0, 291},
+    {"sys_connect", 3, on_connect, 0, 0, 0, 0, 0, 203},
+    {"sys_sendto", 6, on_sendto, 0, 0, 0, 0, 0, 206},
+    {"sys_getdents64", 3, on_getdents, on_getdents_after, 0, 0, 0, 0, 61},
+    {"sys_readlinkat", 4, on_readlinkat, path_ret_after, 0, 0, 0, 0, 78},
+    {"sys_faccessat", 3, on_faccessat, path_ret_after, 0, 0, 0, 0, 48},
+    {"sys_newfstatat", 4, on_fstatat, path_ret_after, 0, 0, 0, 0, 79},
+    {"sys_execve", 3, on_execve, 0, 0, 0, 0, 0, 221},
+    {"sys_socket", 3, on_socket, 0, 0, 0, 0, 0, 198},
+    {"sys_clone", 5, on_clone, on_clone_after, 0, 0, 0, 0, 220},
+    {"sys_ptrace", 4, on_ptrace, on_ptrace_after, 0, 0, 0, 0, 117},
+    {"sys_kill", 2, on_kill, 0, 0, 0, 0, 0, 129},
+    {"sys_tgkill", 3, on_tgkill, 0, 0, 0, 0, 0, 131},
+    {"sys_tkill", 2, on_tkill, 0, 0, 0, 0, 0, 130},
+    {"sys_exit_group", 1, on_exit_group, 0, 0, 0, 0, 0, 94},
+    {"sys_rt_sigqueueinfo", 3, on_sigqueueinfo, 0, 0, 0, 0, 0, 138},
+    {"sys_rt_tgsigqueueinfo", 4, on_tgsigqueueinfo, 0, 0, 0, 0, 0, 240},
+    {"sys_rt_sigaction", 4, on_sigaction, 0, 0, 0, 0, 0, 134},
+    {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0, 0, 0, 132},
+    {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0, 0, 0, 123},
+    {"sys_pread64", 4, on_pread, on_pread_after, 0, 0, 0, 0, 67},
+    {"sys_prctl", 5, on_prctl, 0, 0, 0, 0, 0, 167},
+    {"sys_personality", 1, on_personality, 0, 0, 0, 0, 0, 92},
+    {"sys_mincore", 3, on_mincore, 0, 0, 0, 232, 0, 232},
+    {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424, 0, 424},
+    {"sys_openat2", 6, on_openat, 0, 0, 0, 437, 1, 437},
+    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272, 0, 272},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
+
+/* ---------- KernelTrace 风格全局单 hook 分发器 (4.19 el0_svc_common) ----------
+ * 只对 el0_svc_common 做 1 次 inline patch，30 个 syscall 由静态表分发；
+ * 避免 KP d02 的 hook_install/hook_uninstall 在 30 个热入口上反复文本补丁的竞态。
+ * 4.19: el0_svc_common(struct pt_regs *regs, int scno, int sc_nr, const syscall_fn_t tbl[])
+ * 用 argno=12 取 hook_fargs12_t，args[0..7] 临时填入 regs->regs[0..7] 供既有回调读参。 */
+#define BW_DISP_NR 512
+static short disp[BW_DISP_NR];
+static void *g_disp_addr = 0;
+static int g_disp_active = 0;
+
+static inline void bw_disp_fill_args(hook_fargs12_t *args, ulong_t regs_addr) {
+    for (int i = 0; i < 8; i++)
+        args->args[i] = *(ulong_t *)((char *)regs_addr + i * 8);
+}
+static inline int bw_disp_allow(int idx) {
+    bw_u32_t tu = bw_filter_uid();
+    if (tu == BW_UID_SILENT) return 0;
+    if (tu == 0) return 1;
+    u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
+    if (uid == tu) return 1;
+    /* 非目标 uid：只放行信号/退出类 syscall，保留"谁杀的"证据，其余零用户读跳过 */
+    switch (ents[idx].nr) {
+    case 129: case 130: case 131: case 93: case 94: case 138: case 240: case 424:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static void bw_dispatch_before(hook_fargs12_t *args, void *ud) {
+    (void)ud;
+    ulong_t regs_addr = args->arg0;
+    int nr = (int)args->arg1;
+    if (!regs_addr || nr < 0 || nr >= BW_DISP_NR) return;
+    int idx = (int)disp[nr] - 1;
+    if (idx < 0 || idx >= (int)ENT_N) return;
+    struct hook_ent *e = &ents[idx];
+    if (!e->before || !e->active) return;
+    if (!bw_disp_allow(idx)) return;   /* silent 或非目标 uid：不构造 fargs、不做用户读 */
+    ulong_t a0 = args->arg0, a1 = args->arg1, a2 = args->arg2, a3 = args->arg3;
+    bw_disp_fill_args(args, regs_addr);
+    args->local.data7 = (ulong_t)(idx + 1);
+    args->skip_origin = 0;
+    e->before((hook_fargs4_t *)args, 0);
+    args->arg0 = a0; args->arg1 = a1; args->arg2 = a2; args->arg3 = a3;
+}
+static void bw_dispatch_after(hook_fargs12_t *args, void *ud) {
+    (void)ud;
+    ulong_t regs_addr = args->arg0;
+    int nr = (int)args->arg1;
+    if (!regs_addr || nr < 0 || nr >= BW_DISP_NR) return;
+    int idx = (int)disp[nr] - 1;
+    if (idx < 0 || idx >= (int)ENT_N) return;
+    struct hook_ent *e = &ents[idx];
+    if (!e->after || !e->active) return;
+    if (!bw_disp_allow(idx)) return;
+    ulong_t a0 = args->arg0, a1 = args->arg1, a2 = args->arg2, a3 = args->arg3;
+    bw_disp_fill_args(args, regs_addr);
+    args->ret = *(ulong_t *)((char *)regs_addr);   /* regs->regs[0] = 返回值 */
+    e->after((hook_fargs4_t *)args, 0);
+    args->arg0 = a0; args->arg1 = a1; args->arg2 = a2; args->arg3 = a3;
+}
 
 static void ring_clear(void) {
     bw_ring_reset();     /* per-CPU ring/dedup/seq + fuse/freeze/stop_reason 全部归零 */
@@ -1511,7 +1570,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     user_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.5-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.6-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1576,7 +1635,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.5 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.6 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             user_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1592,39 +1651,86 @@ void bbw_install(void) {
             pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue;
         }
         found++;
-        hook_err_t err;
-        if (!regs_mode && ents[i].fp_nr) {
-            err = hook_syscalln(ents[i].fp_nr, ents[i].nargs,
-                                ents[i].before, ents[i].after, 0);
-            if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s (fp nr=%d)", ents[i].sym, ents[i].fp_nr); }
-            else pr_info("[KPMMON] fp hook fail %s nr=%d err=%d", ents[i].sym, ents[i].fp_nr, err);
-            continue;
-        }
-        /* 4.19 __arm64_sys_*(const struct pt_regs*) is a 1-arg wrapper (Mystic syscall.c:39);
-         * 4.4 sys_* uses direct args with true nargs. */
-        int argno = regs_mode ? 1 : ents[i].nargs;
-        err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
-        if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
-        else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
     }
-    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
-            found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.5-init ts=cntvct cntfrq", 0);
+
+    /* KPM v6.0.6: KernelTrace 风格全局单 hook 分发（4.19 el0_svc_common）。
+     * 只做 1 次 inline text patch，避免 KP d02 hook_install/uninstall 在 30 个
+     * 热 syscall 入口反复补丁/回退的竞态；4.4 或 SCS/失败时回退逐 syscall 钩子。 */
+    if (!regs_mode) {
+        ulong_t svc = kallsyms_lookup_name("el0_svc_common");
+        if (svc && ((u32_t *)svc)[1] == 0xa9bd7bfd) {
+            int ok = 0;
+            for (unsigned int i = 0; i < ENT_N; i++) {
+                if (!ents[i].addr) continue;
+                if (ents[i].nr > 0 && ents[i].nr < BW_DISP_NR) {
+                    disp[ents[i].nr] = (short)(i + 1);
+                    ok++;
+                }
+            }
+            hook_err_t derr = hook_wrap((void *)svc, 12, bw_dispatch_before, bw_dispatch_after, 0);
+            if (!derr) {
+                g_disp_addr = (void *)svc; g_disp_active = 1;
+                installed = ok;
+                for (unsigned int i = 0; i < ENT_N; i++)
+                    if (ents[i].addr) ents[i].active = 1;
+                pr_info("[KPMMON] single-hook dispatcher el0_svc_common=%lx syscalls=%d",
+                        (ulong_t)svc, ok);
+            } else {
+                for (unsigned int i = 0; i < ENT_N; i++)
+                    if (ents[i].nr > 0 && ents[i].nr < BW_DISP_NR) disp[ents[i].nr] = 0;
+                pr_info("[KPMMON] dispatcher hook fail err=%d, fallback per-syscall", derr);
+            }
+        } else if (svc) {
+            pr_info("[KPMMON] SCS detected at el0_svc_common, fallback per-syscall");
+        }
+    }
+
+    if (!g_disp_active) {
+        for (unsigned int i = 0; i < ENT_N; i++) {
+            if (!ents[i].addr) continue;
+            hook_err_t err;
+            if (!regs_mode && ents[i].fp_nr) {
+                err = hook_syscalln(ents[i].fp_nr, ents[i].nargs,
+                                    ents[i].before, ents[i].after, 0);
+                if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s (fp nr=%d)", ents[i].sym, ents[i].fp_nr); }
+                else pr_info("[KPMMON] fp hook fail %s nr=%d err=%d", ents[i].sym, ents[i].fp_nr, err);
+                continue;
+            }
+            int argno = regs_mode ? 1 : ents[i].nargs;
+            err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
+            if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
+            else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
+        }
+    }
+    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d dispatch=%d",
+            found, miss, installed, compat_arm64, g_disp_active);
+    emit(BW_LIFECYCLE, "v6.0.6-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
-    /* G2: mark ring_off first, unhook all, wait in-flight put/drain, then vfree */
+    /* 先 ring_off + 等在途回调归零（此时分发器还在，但 before/after 立即早退），
+     * 再拆唯一 1 个 dispatcher hook（或 4.4 的逐 syscall 表钩子），最后已由
+     * bw_ring_shutdown 释放 ring。KernelTrace 同款单 hook，避免 30 个热文本补丁竞态。 */
     bw_set_freeze_on_kill(0);
-    for (unsigned int i = 0; i < ENT_N; i++) {
-        if (ents[i].active) {
-            if (!regs_mode && ents[i].fp_nr)
-                unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
-            else
-                unhook(ents[i].addr);
+    bw_ring_shutdown();
+    if (g_disp_active) {
+        unhook(g_disp_addr);
+        g_disp_active = 0; g_disp_addr = 0;
+        for (unsigned int i = 0; i < ENT_N; i++) {
             ents[i].active = 0;
+            if (ents[i].nr > 0 && ents[i].nr < BW_DISP_NR) disp[ents[i].nr] = 0;
+        }
+    } else {
+        for (unsigned int i = 0; i < ENT_N; i++) {
+            if (ents[i].active) {
+                if (!regs_mode && ents[i].fp_nr)
+                    unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
+                else
+                    unhook(ents[i].addr);
+                ents[i].active = 0;
+            }
         }
     }
-    pr_info("[KPMMON] v6.0.5 exit seq=%u head=%lu drops=%lu",
-            bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
-    bw_ring_shutdown();
+    pr_info("[KPMMON] v6.0.6 exit seq=%u head=%lu drops=%lu dispatch=%d",
+            bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total(), g_disp_active);
 }
