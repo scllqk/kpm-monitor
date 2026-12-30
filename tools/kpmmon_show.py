@@ -35,7 +35,7 @@
   --fingerprint-out PATH - 导出检测面指纹 JSON（needle 路径、命中/未命中计数、pc 簇）
   --meta-in FILE - 读取 dump --meta 生成的 meta.json（自动补 cntfrq/maps/t0）
 """
-import sys, struct, json, re, os, posixpath, datetime
+import sys, struct, json, re, os, posixpath, datetime, socket
 
 # Optional host-side typed decoding from detached BTF (scllqk/Mystic-Kernel-BTF).
 _BTF = None
@@ -268,6 +268,12 @@ def decode_value(typ, d):
                 aoff = off.get("sin_addr", 4)
                 ip = ".".join(str(b) for b in d[aoff:aoff + 4])
                 return f"{fn}(BTF) {ip}:{port} fd={fd}{extra}"
+            if fam == 10 and _BTF.struct_members("sockaddr_in6"):
+                o6 = {m[0]: m[1] for m in _BTF.struct_members("sockaddr_in6")}
+                a6 = o6.get("sin6_addr", 8)
+                p6 = struct.unpack_from(">H", d, o6.get("sin6_port", 2))[0]
+                ip6 = socket.inet_ntop(socket.AF_INET6, d[a6:a6 + 16])
+                return f"{fn}(BTF) [{ip6}]:{p6} fd={fd}{extra}"
             if fam == 1:
                 poff = off_u.get("sun_path[108]", 2)
                 path = d[poff:].split(b"\0")[0].decode(errors="replace")

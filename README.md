@@ -128,7 +128,7 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 
 - `--btf <detached-btf-419 目录|.btf|vmlinux.h> [--uname $(uname -r)]`：用
   `scllqk/Mystic-Kernel-BTF` 的 bpftool 生成 `vmlinux.h` 计算结构体成员字节偏移
-  （CONNECT 按 `sockaddr_in`/`sockaddr_un` 偏移解出 family/port/IP/UNIX path；
+  （CONNECT 按 `sockaddr_in`/`sockaddr_in6`/`sockaddr_un` 偏移解出 family/port/IPv4/IPv6/UNIX path；
   SOCKET 用 raw BTF enum 解出 `SOCK_STREAM`/`IPPROTO_TCP` 并识别
   `SOCK_CLOEXEC|SOCK_NONBLOCK`），`kernelrelease.txt` 与 `uname -r` 不一致直接拒绝加载；
 - `--profile`：KernelTrace 风格的离线行为剖面（syscall 直方图、按 uid/pid 归并的进程与线程、

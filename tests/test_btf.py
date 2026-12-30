@@ -60,14 +60,19 @@ class BTFTest(unittest.TestCase):
         si = b.struct_members("sockaddr_in")
         self.assertEqual([(m[0], m[1], m[3]) for m in si],
                          [("sin_family", 0, 2), ("sin_port", 2, 2),
-                          ("sin_addr", 4, 4), ("__pad[8]", 8, 1)])
+                          ("sin_addr", 4, 4), ("__pad[8]", 8, 8)])
         su = b.struct_members("sockaddr_un")
-        self.assertEqual([(m[0], m[1]) for m in su],
-                         [("sun_family", 0), ("sun_path[108]", 2)])
+        self.assertEqual([(m[0], m[1], m[3]) for m in su],
+                         [("sun_family", 0, 2), ("sun_path[108]", 2, 108)])
         blob = struct.pack("<HH4B", 2, 0x1F90, 127, 0, 0, 1)
         out = b.decode_struct("sockaddr_in", blob)
         self.assertEqual(out["sin_family"], 2)
         self.assertEqual(out["sin_port"], 0x1F90)
+
+    def test_anon_union_and_array_dims(self):
+        b = btf.BTF(self.d)
+        self.assertEqual(b._sizeof("struct sockaddr_in"), 16)
+        self.assertEqual(b._sizeof("struct sockaddr_un"), 110)
 
     def test_kernelrelease_gate(self):
         btf.BTF(self.d, uname="4.19.325-perf-kebab-scllqk+")
@@ -106,6 +111,8 @@ class BTFTest(unittest.TestCase):
         self.assertEqual(b.enum_const("SOCK_STREAM"), 1)
         self.assertEqual(b.enum_const("IPPROTO_TCP"), 6)
         self.assertIsNotNone(b.struct_members("sockaddr_in"))
+        o6 = {m[0]: m[3] for m in b.struct_members("sockaddr_in6")}
+        self.assertEqual(o6["sin6_addr"], 16)   # 匿名 union 展开 + 数组维度
 
 
 if __name__ == "__main__":

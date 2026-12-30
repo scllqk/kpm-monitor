@@ -122,6 +122,29 @@ class BTF:
         return buf[off:end if end >= 0 else len(buf)].decode("utf-8", errors="replace")
 
     # ---- vmlinux.h struct offsets ----
+    @staticmethod
+    def _split_members(body):
+        members = []
+        for line in body.splitlines():
+            line = line.split("/*")[0].strip()
+            if not line or line.startswith("#") or ";" not in line:
+                continue
+            fp = re.search(r"\(\s*\*\s*(\w+)\s*\)\s*\(", line)
+            if fp:
+                members.append((fp.group(1), "void *"))   # function pointer = 8B
+                continue
+            if "(" in line:
+                continue
+            decl = line.rstrip(";").strip()
+            decl = re.sub(r"\s*:\s*\d+\s*$", "", decl).strip()
+            parts = decl.split()
+            if len(parts) < 2:
+                continue
+            fname = parts[-1].lstrip("*")
+            ctype = " ".join(parts[:-1]).strip()
+            members.append((fname, ctype))
+        return members
+
     def _parse_vmlinux_h(self, path):
         with open(path, "r", errors="replace") as f:
             text = f.read()
@@ -129,24 +152,42 @@ class BTF:
         for m in re.finditer(r"^\s*typedef\s+([^;{}]+?)\s+(\w+)\s*;", text, re.M):
             ctype, alias = m.group(1).strip(), m.group(2)
             self.typedefs[alias] = ctype
-        # struct/union bodies (skip function-pointer members)
-        for m in re.finditer(r"\b(struct|union)\s+(\w+)\s*\{([^{}]*)\}\s*;", text, re.S):
-            kind, name, body = m.group(1), m.group(2), m.group(3)
-            members = []
-            for line in body.splitlines():
-                line = line.split("/*")[0].strip()
-                if not line or line.startswith("#") or "(" in line or ";" not in line:
-                    continue
-                decl = line.rstrip(";").strip()
-                # strip bitfield width if present
-                decl = re.sub(r"\s*:\s*\d+\s*$", "", decl).strip()
-                parts = decl.split()
-                if len(parts) < 2:
-                    continue
-                fname = parts[-1].lstrip("*")
-                ctype = " ".join(parts[:-1]).strip()
-                members.append((fname, ctype))
-            (self.structs if kind == "struct" else self.unions)[name] = members
+        # balanced-brace scanner: handles nested anonymous struct/union bodies
+        blocks = []
+        for m in re.finditer(r"\b(struct|union)\s+(\w+)\s*\{", text):
+            depth, i = 1, m.end()
+            while i < len(text) and depth:
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                i += 1
+            if depth == 0:
+                blocks.append((m.group(1), m.group(2), text[m.end():i - 1]))
+        anon_seq = [0]
+
+        def expand_anon(body):
+            def repl(m):
+                k, inner, tail = m.group(1), m.group(2), m.group(3)
+                anon_seq[0] += 1
+                anon = f"__anon_{anon_seq[0]}"
+                (self.structs if k == "struct" else self.unions)[anon] = self._split_members(inner)
+                am = re.match(r"^(\w+)\s*(\[\s*\d+\s*\])?", tail.strip())
+                return f"{k} {anon} {am.group(1) if am else '__pad_' + anon}{am.group(2) if am and am.group(2) else ''};"
+            return re.sub(r"\b(struct|union)\s*\{([^{}]*)\}\s*([^;]*);", repl, body, flags=re.S)
+
+        for kind, name, body in blocks:
+            (self.structs if kind == "struct" else self.unions)[name] = (
+                self._split_members(expand_anon(body)))
+
+    def _member_size(self, fname, ctype, depth=0):
+        """Field declared as `type name[3][4];` -> sizeof(type) * 3 * 4."""
+        arr = re.search(r"((?:\[\s*\d+\s*\])+)$", fname or "")
+        mult = 1
+        if arr:
+            for d in re.findall(r"\[\s*(\d+)\s*\]", arr.group(1)):
+                mult *= int(d)
+        return self._sizeof(ctype, depth + 1) * mult
 
     def _sizeof(self, ctype, depth=0):
         if depth > 8:
@@ -164,7 +205,8 @@ class BTF:
         sm = re.match(r"^(?:const\s+)?(?:volatile\s+)?(struct|union)\s+(\w+)$", ctype)
         if sm:
             members = (self.structs if sm.group(1) == "struct" else self.unions).get(sm.group(2), [])
-            return sum(self._sizeof(t, depth + 1) for _n, t in members)
+            sizes = [self._member_size(n, t, depth + 1) for n, t in members]
+            return max(sizes) if sm.group(1) == "union" else sum(sizes)
         # atomic_t / refcount_t / etc. -> 4
         if ctype in ("atomic_t", "atomic_long_t", "refcount_t", "kref"):
             return 4
@@ -178,7 +220,7 @@ class BTF:
         out = []
         off = 0
         for fname, ctype in members:
-            sz = self._sizeof(ctype)
+            sz = self._member_size(fname, ctype)
             if name in self.unions:
                 off = 0
             out.append((fname, off, ctype, sz, False))
