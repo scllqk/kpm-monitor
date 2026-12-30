@@ -88,6 +88,7 @@ typedef unsigned long ulong_t;
 typedef unsigned short u16_t;
 typedef unsigned int u32_t;
 typedef unsigned char u8_t;
+extern unsigned long *sys_call_table;   /* KP_EXPORT_SYMBOL(sys_call_table) */
 
 /* ---------- 事件类型 ---------- */
 enum {
@@ -1442,68 +1443,6 @@ static struct hook_ent ents[] = {
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
-/* ---------- KernelTrace 风格全局单 hook 分发器 (4.19 el0_svc_common) ----------
- * 只对 el0_svc_common 做 1 次 inline patch，30 个 syscall 由静态表分发；
- * 避免 KP d02 的 hook_install/hook_uninstall 在 30 个热入口上反复文本补丁的竞态。
- * 4.19: el0_svc_common(struct pt_regs *regs, int scno, int sc_nr, const syscall_fn_t tbl[])
- * 用 argno=12 取 hook_fargs12_t，args[0..7] 临时填入 regs->regs[0..7] 供既有回调读参。 */
-#define BW_DISP_NR 512
-static short disp[BW_DISP_NR];
-static void *g_disp_addr = 0;
-static int g_disp_active = 0;
-
-static inline void bw_disp_fill_args(hook_fargs12_t *args, ulong_t regs_addr) {
-    for (int i = 0; i < 8; i++)
-        args->args[i] = *(ulong_t *)((char *)regs_addr + i * 8);
-}
-static inline int bw_disp_allow(int idx) {
-    bw_u32_t tu = bw_filter_uid();
-    if (tu == BW_UID_SILENT) return 0;
-    if (tu == 0) return 1;
-    u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
-    if (uid == tu) return 1;
-    /* 非目标 uid：只放行信号/退出类 syscall，保留"谁杀的"证据，其余零用户读跳过 */
-    switch (ents[idx].nr) {
-    case 129: case 130: case 131: case 93: case 94: case 138: case 240: case 424:
-        return 1;
-    default:
-        return 0;
-    }
-}
-static void bw_dispatch_before(hook_fargs12_t *args, void *ud) {
-    (void)ud;
-    ulong_t regs_addr = args->arg0;
-    int nr = (int)args->arg1;
-    if (!regs_addr || nr < 0 || nr >= BW_DISP_NR) return;
-    int idx = (int)disp[nr] - 1;
-    if (idx < 0 || idx >= (int)ENT_N) return;
-    struct hook_ent *e = &ents[idx];
-    if (!e->before || !e->active) return;
-    if (!bw_disp_allow(idx)) return;   /* silent 或非目标 uid：不构造 fargs、不做用户读 */
-    ulong_t a0 = args->arg0, a1 = args->arg1, a2 = args->arg2, a3 = args->arg3;
-    bw_disp_fill_args(args, regs_addr);
-    args->local.data7 = (ulong_t)(idx + 1);
-    args->skip_origin = 0;
-    ((void (*)(hook_fargs4_t *, void *))e->before)((hook_fargs4_t *)args, 0);
-    args->arg0 = a0; args->arg1 = a1; args->arg2 = a2; args->arg3 = a3;
-}
-static void bw_dispatch_after(hook_fargs12_t *args, void *ud) {
-    (void)ud;
-    ulong_t regs_addr = args->arg0;
-    int nr = (int)args->arg1;
-    if (!regs_addr || nr < 0 || nr >= BW_DISP_NR) return;
-    int idx = (int)disp[nr] - 1;
-    if (idx < 0 || idx >= (int)ENT_N) return;
-    struct hook_ent *e = &ents[idx];
-    if (!e->after || !e->active) return;
-    if (!bw_disp_allow(idx)) return;
-    ulong_t a0 = args->arg0, a1 = args->arg1, a2 = args->arg2, a3 = args->arg3;
-    bw_disp_fill_args(args, regs_addr);
-    args->ret = *(ulong_t *)((char *)regs_addr);   /* regs->regs[0] = 返回值 */
-    ((void (*)(hook_fargs4_t *, void *))e->after)((hook_fargs4_t *)args, 0);
-    args->arg0 = a0; args->arg1 = a1; args->arg2 = a2; args->arg3 = a3;
-}
-
 static void ring_clear(void) {
     bw_ring_reset();     /* per-CPU ring/dedup/seq + fuse/freeze/stop_reason 全部归零 */
     dbg_readsample = 0;
@@ -1570,7 +1509,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     user_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.6-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.7-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1635,7 +1574,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.6 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.7 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             user_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1651,86 +1590,31 @@ void bbw_install(void) {
             pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue;
         }
         found++;
+        /* v6.0.7: 只走 KP hook_syscalln -> fp_wrap_syscalln (sys_call_table 表项
+         * 指针替换，单条 64 位写 + dsb)，绝不 hook_wrap 文本补丁 —— KP d02 的
+         * hook_install/unhook 无 cpu_stop_machine，30 个热函数文本补丁/回退会 panic。 */
+        hook_err_t err = hook_syscalln(ents[i].nr, ents[i].nargs,
+                                       ents[i].before, ents[i].after, 0);
+        if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s nr=%d", ents[i].sym, ents[i].nr); }
+        else pr_info("[KPMMON] hook fail %s nr=%d err=%d", ents[i].sym, ents[i].nr, err);
     }
-
-    /* KPM v6.0.6: KernelTrace 风格全局单 hook 分发（4.19 el0_svc_common）。
-     * 只做 1 次 inline text patch，避免 KP d02 hook_install/uninstall 在 30 个
-     * 热 syscall 入口反复补丁/回退的竞态；4.4 或 SCS/失败时回退逐 syscall 钩子。 */
-    if (!regs_mode) {
-        ulong_t svc = kallsyms_lookup_name("el0_svc_common");
-        if (svc && ((u32_t *)svc)[1] == 0xa9bd7bfd) {
-            int ok = 0;
-            for (unsigned int i = 0; i < ENT_N; i++) {
-                if (!ents[i].addr) continue;
-                if (ents[i].nr > 0 && ents[i].nr < BW_DISP_NR) {
-                    disp[ents[i].nr] = (short)(i + 1);
-                    ok++;
-                }
-            }
-            hook_err_t derr = hook_wrap((void *)svc, 12, bw_dispatch_before, bw_dispatch_after, 0);
-            if (!derr) {
-                g_disp_addr = (void *)svc; g_disp_active = 1;
-                installed = ok;
-                for (unsigned int i = 0; i < ENT_N; i++)
-                    if (ents[i].addr) ents[i].active = 1;
-                pr_info("[KPMMON] single-hook dispatcher el0_svc_common=%lx syscalls=%d",
-                        (ulong_t)svc, ok);
-            } else {
-                for (unsigned int i = 0; i < ENT_N; i++)
-                    if (ents[i].nr > 0 && ents[i].nr < BW_DISP_NR) disp[ents[i].nr] = 0;
-                pr_info("[KPMMON] dispatcher hook fail err=%d, fallback per-syscall", derr);
-            }
-        } else if (svc) {
-            pr_info("[KPMMON] SCS detected at el0_svc_common, fallback per-syscall");
-        }
-    }
-
-    if (!g_disp_active) {
-        for (unsigned int i = 0; i < ENT_N; i++) {
-            if (!ents[i].addr) continue;
-            hook_err_t err;
-            if (!regs_mode && ents[i].fp_nr) {
-                err = hook_syscalln(ents[i].fp_nr, ents[i].nargs,
-                                    ents[i].before, ents[i].after, 0);
-                if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s (fp nr=%d)", ents[i].sym, ents[i].fp_nr); }
-                else pr_info("[KPMMON] fp hook fail %s nr=%d err=%d", ents[i].sym, ents[i].fp_nr, err);
-                continue;
-            }
-            int argno = regs_mode ? 1 : ents[i].nargs;
-            err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
-            if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s", ents[i].sym); }
-            else pr_info("[KPMMON] hook fail %s err=%d", ents[i].sym, err);
-        }
-    }
-    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d dispatch=%d",
-            found, miss, installed, compat_arm64, g_disp_active);
-    emit(BW_LIFECYCLE, "v6.0.6-init ts=cntvct cntfrq", 0);
+    pr_info("[KPMMON] hook table=%lx (fp=%d)", (ulong_t)sys_call_table, sys_call_table ? 1 : 0);
+    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
+            found, miss, installed, compat_arm64);
+    emit(BW_LIFECYCLE, "v6.0.7-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
-    /* 先 ring_off + 等在途回调归零（此时分发器还在，但 before/after 立即早退），
-     * 再拆唯一 1 个 dispatcher hook（或 4.4 的逐 syscall 表钩子），最后已由
-     * bw_ring_shutdown 释放 ring。KernelTrace 同款单 hook，避免 30 个热文本补丁竞态。 */
+    /* 先 ring_off + 等在途回调归零，再逐项 fp_unwrap_syscalln 恢复 sys_call_table 表项；
+     * 全程无内核文本写，避免 KP d02 文本补丁竞态。 */
     bw_set_freeze_on_kill(0);
     bw_ring_shutdown();
-    if (g_disp_active) {
-        unhook(g_disp_addr);
-        g_disp_active = 0; g_disp_addr = 0;
-        for (unsigned int i = 0; i < ENT_N; i++) {
+    for (unsigned int i = 0; i < ENT_N; i++) {
+        if (ents[i].active) {
+            unhook_syscalln(ents[i].nr, ents[i].before, ents[i].after);
             ents[i].active = 0;
-            if (ents[i].nr > 0 && ents[i].nr < BW_DISP_NR) disp[ents[i].nr] = 0;
-        }
-    } else {
-        for (unsigned int i = 0; i < ENT_N; i++) {
-            if (ents[i].active) {
-                if (!regs_mode && ents[i].fp_nr)
-                    unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
-                else
-                    unhook(ents[i].addr);
-                ents[i].active = 0;
-            }
         }
     }
-    pr_info("[KPMMON] v6.0.6 exit seq=%u head=%lu drops=%lu dispatch=%d",
-            bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total(), g_disp_active);
+    pr_info("[KPMMON] v6.0.7 exit seq=%u head=%lu drops=%lu",
+            bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
 }
