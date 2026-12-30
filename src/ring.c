@@ -275,6 +275,13 @@ static void bw_account_drop(bw_u16_t type, int prio) {
     if (prio) __atomic_add_fetch(&prio_drop, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&drop_class[bw_event_class(type)], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&fuse_drop, 1, __ATOMIC_RELAXED);
+    /* v6.0.11: 同步计入 per-CPU drops（此前 h->drops 从不递增，status drops
+     * 与 drain drops_out 恒 0，只有 fusedrop/drop_cls 在计数）。 */
+    struct bw_ring_hdr *h = g_hdr;
+    if (h) {
+        bw_u32_t c = cur_cpu();
+        if (c < g_nr_cpus) __atomic_add_fetch(&h[c].drops, 1, __ATOMIC_RELAXED);
+    }
 }
 
 /* R1: drop-new-when-full; writers NEVER advance tail. */
