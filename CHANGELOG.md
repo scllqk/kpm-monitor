@@ -2,12 +2,25 @@
 
 kpm-monitor 版本历史。当前版本见 README。
 
-> **当前版本 v6.0.15（2026-12-30，分支 `perf-percpu-ring`）**：8T/Mystic 4.19 真机全功能测试
-> **79/79 PASS**（tools/e2e_v6015.py：加载/ABI/30 hook、selftest、ctl0 控制面、uid/pid/comm/path/
+> **当前版本 v6.0.16（2026-12-30，分支 `perf-percpu-ring`）**：8T/Mystic 4.19 真机全功能测试
+> **81/81 PASS**（tests/e2e_kpmmon.py：加载/ABI/30 hook、selftest、ctl0 控制面、uid/pid/comm/path/
 > sig 过滤、stage 1/3/7、peek/dump/ACL、11 类事件逐项触发（含 syscall_probe 触达 personality/
 > ptrace/mincore/kcmp/pidfd/sigqueue/tkill/tgkill/prctl/statx/sendto）、freeze_on_kill、单核与
 > 多核洪泛 drop-new、真实 App 启动 STACK 7 帧、解码器 9 种模式、kpmmon.py 全部子命令、
 > 卸载 rc=0 无 Oops）；另行 5 轮 4 核 pin 洪泛 seq 乱序 0 次。未配置任何开机自启。
+
+- 6.0.16（2026-12-30，**Phase A：消除 bionic prctl 噪声 + 高水位优先准入**）：
+  ① `on_prctl` 加 option 白名单，丢 `PR_SET_VMA(0x53564d41)`（bionic ~150 次/进程启动），
+  只保留 dumpable/name/seccomp/no_new_privs/ptracer/pdeathsig/mm/tagged_addr 等反调试项；
+  新增 `prctl_skip` 计数，实测全量 dump 253 条 PRCTL 中 `PR_SET_VMA=0`、clear 后累计
+  `prctl_skip=3811`。② per-CPU ring 1024→2048（8T 8 CPU 约 2.2MB），高水位 3/4→9/10，
+  并把 `SOCKET/CONNECT/SENDTO/EXECVE/PTRACE/SIGACTION/SIGALTSTACK/PRCTL/PERSON/KCMP/
+  MINCORE/PIDFD_SIGNAL` 提升为高水位优先类；满槽仍 drop-new 防卡死。实测洪泛
+  `drops=505012=fusedrop`，并发洪泛下 SOCKET/SENDTO 仍存活（T12C）。③ 尝试用 KP 导出的
+  `sys_call_table` 做 `ni_syscall` 精确标注，但实测 `sct[437]` 非普通函数指针（KP 接管后
+  表项语义不同），已回退该探测，保留准确日志 `skip optional sys_openat2 (absent in this kernel)`；
+  `kcmp` 因 `CONFIG_CHECKPOINT_RESTORE=n` 返回 ENOSYS（KCMP 事件可触发），属内核能力缺失。
+  CI `52752152641` 双 job 绿；8T 全量 **81/81 PASS** + 5 轮 4 核 pin 洪泛 0 倒序。
 
 - 6.0.15（2026-12-30，**修多核并发下 drain seq 倒序**）：`bw_reserve_seq` 在本核 IRQ 关闭的
   极小临界区内同时取全局 seq 和预留 per-CPU 槽，保证同核槽序 == seq 序；配合 6.0.14 的

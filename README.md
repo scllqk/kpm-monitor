@@ -1,10 +1,10 @@
-# kpm-monitor v6.0.15
+# kpm-monitor v6.0.16
 
 KernelPatch / APatch 内核态 **App syscall 只读监视器**，面向壳反调试对抗取证。
 记录目标 App 的路径/fd/网络/信号/退出/反调试类 syscall 与用户态调用链，事件经
 **per-CPU 无锁环形缓冲**由魔法路径导出，用户态解码器还原事件流、检测链与抹前/抹后差分。
 
-## 能力（v6.0.15）
+## 能力（v6.0.16）
 
 - **30 个可用 syscall hook**（31 条含本内核不存在的 `openat2` 自动 optional 跳过；含 `mincore` / `pidfd_send_signal`），默认全静默；
   4.19 `__arm64_sys_*(const struct pt_regs *)` 按真实 1 参签名挂钩，4.4 `sys_*` 直参；
@@ -66,7 +66,7 @@ $K kpm ctl0 kpm-monitor selftest     # 先验 ABI/符号/CPU 数/cntfrq
 $K kpm unload kpm-monitor            # 逐项解钩 + 等排空 + 释放动态 ring
 ```
 
-禁止开机自启；加载前核对版本串 `version=6.0.15`，v5.7.1 回退包见备份目录。
+禁止开机自启；加载前核对版本串 `version=6.0.16`，v5.7.1 回退包见备份目录。
 
 ## 控制（ctl0，stdout 为 ok，诊断在 dmesg）
 
@@ -124,11 +124,13 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 
 ## 版本
 
-当前 **v6.0.15**（2026-12-30）：8T/Mystic 4.19 真机全功能测试 79/79 PASS（加载/卸载、事件覆盖、
+当前 **v6.0.16**（2026-12-30）：8T/Mystic 4.19 真机全功能测试 81/81 PASS（加载/卸载、事件覆盖、
 过滤/stage、peek/dump、freeze、单核/多核洪泛 drop-new 与 seq 严格排序、真实 App STACK 7 帧、
 解码器与 kpmmon.py）。修掉 v6.0.5–6.0.14 的加载 usercopy 参数序、卸载 NULL 解引用、
-prctl cap 位置、drops 计数、personality 符号、drain seq 倒序问题。已知取舍：热点 CPU 持续洪水会 drop-new；
-本内核 `kcmp` 因 CONFIG_CHECKPOINT_RESTORE=n 返回 ENOSYS（hook 可触发但无实际语义）。
+prctl cap 位置、drops 计数、personality 符号、drain seq 倒序问题；v6.0.16 过滤 bionic
+PR_SET_VMA 噪声（2048 槽/CPU + 90% 高水位 + 关键事件优先准入）。已知取舍：热点 CPU 持续洪水会 drop-new；
+本内核 `kcmp` 因 CONFIG_CHECKPOINT_RESTORE=n 返回 ENOSYS（hook 可触发但无实际语义）；
+32 位 compat 进程按设计不在捕获面（已定案接受）。
 历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
