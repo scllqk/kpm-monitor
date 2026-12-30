@@ -156,7 +156,19 @@ static long (*getuid_p)(void) = 0;
 static long (*getpid_p)(void) = 0;
 static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
-static long (*user_read_p)(void *, const void *, unsigned long) = 0; /* user-nofault reader */
+static long (*bpf_cfu_p)(void *, u32_t, const void *) = 0;   /* bpf_copy_from_user: (dst,size,src)! */
+static long (*probe_ur_p)(void *, const void *, unsigned long) = 0;
+static long (*nofault_p)(void *, const void *, unsigned long) = 0;
+/* 统一读用户内存入口：签名固定 (dst,src,len)。bpf_copy_from_user 的参数顺序是
+ * (dst,size,src)，直接当 (dst,src,len) 调用会把用户指针当 size，触发
+ * mm/usercopy.c usercopy_abort BUG（v6.0.5–6.0.8 在 8T 上死机的根因）。 */
+static long user_read_impl(void *dst, const void *src, unsigned long len) {
+    if (bpf_cfu_p) return bpf_cfu_p(dst, (u32_t)len, src);
+    if (probe_ur_p) return probe_ur_p(dst, src, len);
+    if (nofault_p) return nofault_p(dst, src, len);
+    return -1;
+}
+static long (*user_read_p)(void *, const void *, unsigned long) = user_read_impl;
 static int comm_off = -1;
 static int compat_arm64 = 0;
 static int regs_mode = 0;
@@ -1506,9 +1518,9 @@ void bbw_ctl(const char *args, char *out, int outlen) {
         } else if (arg_eq(args, "selftest", 8)) {
             pr_info("[KPMMON] SELFTEST uid=%d pid=%d c2u=%d nf=%d regs=%d comm=%d cpus=%u per_cpu=%u cntfrq=%u stage=0x%x",
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
-                    user_read_p ? 1 : 0, regs_mode, comm_off,
+                    (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.8-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.9-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1559,11 +1571,12 @@ void bbw_install(void) {
     strncpy_from_user_p = (typeof(strncpy_from_user_p))kallsyms_lookup_name("strncpy_from_user");
     /* 4.19: copy_from_kernel_nofault 读用户地址会 -EFAULT(rc=-14)，
      * 必须改用内核导出的用户态读取 bpf_copy_from_user / probe_user_read。 */
-    user_read_p = (typeof(user_read_p))kallsyms_lookup_name("bpf_copy_from_user");
-    if (!user_read_p)
-        user_read_p = (typeof(user_read_p))kallsyms_lookup_name("probe_user_read");
-    if (!user_read_p)
-        user_read_p = (typeof(user_read_p))kallsyms_lookup_name("copy_from_kernel_nofault");
+    bpf_cfu_p = (typeof(bpf_cfu_p))kallsyms_lookup_name("bpf_copy_from_user");
+    probe_ur_p = (typeof(probe_ur_p))kallsyms_lookup_name("probe_user_read");
+    nofault_p = (typeof(nofault_p))kallsyms_lookup_name("copy_from_kernel_nofault");
+    if (!nofault_p)
+        nofault_p = (typeof(nofault_p))kallsyms_lookup_name("probe_kernel_read");
+    user_read_p = user_read_impl;
     if (!copy_to_user_p) {
         copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
         c2u_raw = 1;
@@ -1573,10 +1586,10 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.8 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.9 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
-            user_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
+            (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
             bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq());
 
     for (unsigned int i = 0; i < ENT_N; i++) {
@@ -1589,7 +1602,7 @@ void bbw_install(void) {
             pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue;
         }
         found++;
-        /* v6.0.8: 回到逐 syscall inline hook_wrap（v6.0.2/6.0.4 实测可加载；
+        /* v6.0.9: 逐 syscall inline hook_wrap（v6.0.2/6.0.4 实测可加载；
          * d05 的 hook_syscalln(fp_hook_wrap) 在活机上挂 4 个即 panic，
          * el0_svc_common 单 hook 同样 panic）。4.4 的 fp_nr 项仍走 hook_syscalln。 */
         hook_err_t err;
@@ -1604,7 +1617,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.8-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.9-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1620,6 +1633,6 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.8 exit seq=%u head=%lu drops=%lu",
+    pr_info("[KPMMON] v6.0.9 exit seq=%u head=%lu drops=%lu",
             bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
 }
