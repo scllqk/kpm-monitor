@@ -2,6 +2,32 @@
 
 kpm-monitor 版本历史。当前版本见 README。
 
+> **当前版本 v6.0.10（2026-12-30，分支 `perf-percpu-ring`）**：8T/Mystic 4.19 真机实测通过
+> （load 30/30 → selftest → arm/dump 出 STACK 6~7 帧与 CONNECT sockaddr → unload rc=0；
+> 连续 load/unload 两次 rc=0、无 Oops）。根因两条已实锤：v6.0.5–6.0.8 加载死机 =
+> `bpf_copy_from_user` 参数顺序写反触发 usercopy_abort BUG；v6.0.9 卸载死机 =
+> `bbw_uninstall` 在 `bw_ring_shutdown()` 释放/置空 `g_hdr` 后打印 head/drops → NULL 解引用。
+> 未配置任何开机自启。v5.7.1 为上一稳定版（回退包见备份目录）。
+
+- 6.0.10（2026-12-30，**修卸载 NULL 解引用 + 竞态加固**）：`bbw_uninstall` 先快照
+  `seq/head/drops` 再 `bw_ring_shutdown()`；`bw_ring_head_total/drops_total` 加空指针守卫；
+  `bw_evt_put`/`bw_ring_drain` 改为先 `active_*++`(SEQ_CST) 再查 `ring_off/g_hdr/g_slots`，
+  shutdown 用 SEQ_CST+fence 等归零后再 vfree。CI `52735912068` 绿；真机 load/unload×3 rc=0，
+  `exit seq=1034 head=1034 drops=0`，dmesg 无新 Oops（panic_on_oops 测试时临时 0，测完恢复 1）。
+
+- 6.0.9（2026-12-30，**修加载死机真根因**）：`bpf_copy_from_user` 真实签名是
+  `(dst, u32 size, const void __user *src)`，此前按 `(dst, src, len)` 调用 → 用户指针被当
+  size，`__check_object_size` 报 `Kernel memory overwrite attempt detected to process stack` /
+  `kernel BUG at mm/usercopy.c:103`（`sys_connect` 钩子一生效即触发，全系统 connect 都会中）。
+  修法：统一 `user_read_impl(dst, src, len)` 封装，bpf 后端按正确顺序调用；
+  `copy_from_kernel_nofault` 顺序对但读用户地址恒 -EFAULT（STACK 全 0）。CI `52726621270` 绿；
+  真机 load 成功；`panic_on_oops=0` 下实测 STACK count=6~7 帧、CONNECT sockaddr 正常。
+
+- 6.0.5–6.0.8（2026-12-30，中间排查版，均因上述 usercopy BUG 在加载后死机）：6.0.5 引入
+  `bpf_copy_from_user` 用户读；6.0.6 单 hook `el0_svc_common`；6.0.7 全量 `hook_syscalln`(fp)；
+  6.0.8 改回逐 syscall inline `hook_wrap`。排查方法：`echo 0 > /proc/sys/kernel/panic_on_oops`
+  后拿完整 dmesg Oops 栈（panic_on_oops=1 时 panic() 会 smp_send_stop，adb 抓 /proc/kmsg 尾部丢失）。
+
 > **当前版本 v6.0.4（2026-12-30，分支 `perf-percpu-ring`）**：CI 全绿；
 > v6.0.1 已通过 8T/Mystic 4.19 真机实测并卸载复原。v6.0.2 大 ring 在 8T 触发 panic 已回退。
 > 未配置任何开机自启。v5.7.1 为上一稳定版（回退包见备份目录）。
