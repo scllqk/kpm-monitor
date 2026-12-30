@@ -156,7 +156,7 @@ static long (*getuid_p)(void) = 0;
 static long (*getpid_p)(void) = 0;
 static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
-static long (*nofault_read_p)(void *, const void *, unsigned long) = 0;
+static long (*user_read_p)(void *, const void *, unsigned long) = 0; /* user-nofault reader */
 static int comm_off = -1;
 static int compat_arm64 = 0;
 static int regs_mode = 0;
@@ -208,11 +208,11 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
         r = strncpy_from_user_p(dst, src, n);
         if (r > 0) return r;
     }
-    if (nofault_read_p && src) {
+    if (user_read_p && src) {
         long off = 0;
         char c = 0;
         while (off < n) {
-            if (nofault_read_p(&c, (const char *)src + off, 1) != 0) break;
+            if (user_read_p(&c, (const char *)src + off, 1) != 0) break;
             dst[off] = c;
             if (!c) return off;
             off++;
@@ -336,10 +336,10 @@ static void fd_note_read(u32_t pid, int fd, ulong_t *reads, u32_t *nsamp,
 static int fd_acc_sample(u32_t pid, int fd, const void *ubuf, int len,
                          char *out64, ulong_t *start, u32_t cap) {
     int ready = 0;
-    if (!ubuf || len <= 0 || !nofault_read_p) return 0;
+    if (!ubuf || len <= 0 || !user_read_p) return 0;
     char tmp[64];
     int avail = len < 64 ? len : 64;
-    if (nofault_read_p(tmp, ubuf, avail) != 0) return 0;
+    if (user_read_p(tmp, ubuf, avail) != 0) return 0;
     unsigned int h = fd_hash(pid, fd);
     fd_lock_a(h);
     for (int i = 0; i < 8; i++) {
@@ -402,10 +402,10 @@ static void rs_table_clear(void) {
 static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
                      char *out64, ulong_t *start, u32_t cap) {
     int ready = 0;
-    if (!ubuf || len <= 0 || !nofault_read_p) return 0;
+    if (!ubuf || len <= 0 || !user_read_p) return 0;
     char tmp[64];
     int avail = len < 64 ? len : 64;
-    if (nofault_read_p(tmp, ubuf, avail) != 0) return 0;
+    if (user_read_p(tmp, ubuf, avail) != 0) return 0;
     unsigned int h = rs_hash(pid, fd);
     rs_lock_a(h);
     struct rs_acc *slot = 0;
@@ -698,7 +698,7 @@ static int stack_code_like(ulong_t c, ulong_t pc, ulong_t sp) {
     return diff > 0x100000UL;
 }
 static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t sp, u32_t pid) {
-    if (!nofault_read_p) return;
+    if (!user_read_p) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)tag;
@@ -709,7 +709,7 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
     ulong_t cur = fp;
     while (n < 7 && cur >= 0x10000UL && cur < 0x800000000000UL) {
         ulong_t pair[2];
-        if (nofault_read_p(pair, (const void *)cur, 16) != 0) break;
+        if (user_read_p(pair, (const void *)cur, 16) != 0) break;
         ulong_t next_fp = pair[0], ret_pc = pair[1];
         if (stack_code_like(ret_pc, pc, sp)) {
             *(ulong_t *)&d[24 + n * 8] = ret_pc;
@@ -724,7 +724,7 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
         mode = 1;
         ulong_t words[64 / 8];
         for (int blk = 0; blk < 8 && n < 7; blk++) {
-            if (nofault_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
+            if (user_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
             for (int w = 0; w < 8 && n < 7; w++) {
                 ulong_t c = words[w];
                 if (!stack_code_like(c, pc, sp)) continue;
@@ -738,12 +738,6 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
                 if (!dup) { *(ulong_t *)&d[24 + n * 8] = c; n++; }
             }
         }
-    }
-    if (mode == 1 && n == 0 && dbg_stack_cap < 8) {
-        ulong_t w[8];
-        long rc = nofault_read_p(w, (const void *)sp, 64);
-        pr_info("[KPMMON] dbg-sp pid=%u pc=0x%lx sp=0x%lx rc=%ld w0=0x%lx w1=0x%lx w2=0x%lx w3=0x%lx w4=0x%lx w5=0x%lx w6=0x%lx w7=0x%lx",
-                pid, pc, sp, rc, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
     }
     d[80] = (char)n;    /* frame count (<=7) */
     d[81] = (char)mode; /* 0=fp-chain, 1=sp-scan fallback */
@@ -964,7 +958,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
     (void)ud;
     if (!a->local.data0) return;              /* before 未标记，跳过 */
     long n = (long)a->ret;
-    if (n <= 0 || !nofault_read_p) return;
+    if (n <= 0 || !user_read_p) return;
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int fd = (int)a->local.data1;
     const char *pp = (const char *)&a->local.data2;  /* path 前 7 字符 */
@@ -980,7 +974,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
         for (int b = 0; b < blocks; b++) {
             char s[PAYLOAD];
             for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
-            if (nofault_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
+            if (user_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
                 continue;
             *(int *)&s[0] = fd;
             *(int *)&s[4] = 64;
@@ -1064,8 +1058,8 @@ static void on_connect(hook_fargs3_t *a, void *ud) {
     (void)ud;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    if (nofault_read_p && sysarg(a, 1))
-        nofault_read_p(d, (const void *)sysarg(a, 1), 16);
+    if (user_read_p && sysarg(a, 1))
+        user_read_p(d, (const void *)sysarg(a, 1), 16);
     *(int *)&d[16] = (int)sysarg(a, 0);
     emit(BW_CONNECT, d, 20);
 }
@@ -1100,7 +1094,7 @@ static void on_getdents(hook_fargs3_t *a, void *ud) {
 static void on_getdents_after(hook_fargs3_t *a, void *ud) {
     (void)ud;
     long n = (long)a->ret;
-    if (n <= 0 || !a->local.data0 || !nofault_read_p) return;
+    if (n <= 0 || !a->local.data0 || !user_read_p) return;
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
     int fd = (int)a->local.data1;
     u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
@@ -1111,11 +1105,11 @@ static void on_getdents_after(hook_fargs3_t *a, void *ud) {
     int entries = 0;
     while (pos + 19 <= lim && entries < 128) {
         unsigned short reclen = 0;
-        if (nofault_read_p(&reclen, buf + pos + 16, 2) != 0) break;
+        if (user_read_p(&reclen, buf + pos + 16, 2) != 0) break;
         if (reclen < 19 || pos + reclen > lim) break;
         char name[32];
         for (int i = 0; i < 31; i++) name[i] = 0;
-        nofault_read_p(name, buf + pos + 19, 31);  /* d_name */
+        user_read_p(name, buf + pos + 19, 31);  /* d_name */
         entries++;
         if (name[0]) {
             char d[PAYLOAD];
@@ -1211,7 +1205,7 @@ static void on_pread(hook_fargs4_t *a, void *ud) {
  * 一次性大块分块（不像 read 走跨调用累加），独立 cap 256，不碰 rs_table。 */
 static void on_pread_after(hook_fargs4_t *a, void *ud) {
     (void)ud;
-    if (!a->local.data0 || !nofault_read_p) return;
+    if (!a->local.data0 || !user_read_p) return;
     long n = (long)a->ret;
     if (n < 64) return;   /* 只对大块读采样，短读无侦察价值 */
     if (dbg_pread_sample >= BW_PREAD_SAMPLE_CAP) return;
@@ -1223,7 +1217,7 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
         if (dbg_pread_sample >= BW_PREAD_SAMPLE_CAP) break;
         char s[PAYLOAD];
         for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
-        if (nofault_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
+        if (user_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
             continue;
         *(int *)&s[0] = fd;
         *(int *)&s[4] = 64;
@@ -1515,9 +1509,9 @@ void bbw_ctl(const char *args, char *out, int outlen) {
         } else if (arg_eq(args, "selftest", 8)) {
             pr_info("[KPMMON] SELFTEST uid=%d pid=%d c2u=%d nf=%d regs=%d comm=%d cpus=%u per_cpu=%u cntfrq=%u stage=0x%x",
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
-                    nofault_read_p ? 1 : 0, regs_mode, comm_off,
+                    user_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.4-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.5-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1566,9 +1560,13 @@ void bbw_install(void) {
     getpid_p = (typeof(getpid_p))resolve_sys("sys_getpid");
     copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("__arch_copy_to_user");
     strncpy_from_user_p = (typeof(strncpy_from_user_p))kallsyms_lookup_name("strncpy_from_user");
-    nofault_read_p = (typeof(nofault_read_p))kallsyms_lookup_name("copy_from_kernel_nofault");
-    if (!nofault_read_p)
-        nofault_read_p = (typeof(nofault_read_p))kallsyms_lookup_name("probe_kernel_read");
+    /* 4.19: copy_from_kernel_nofault 读用户地址会 -EFAULT(rc=-14)，
+     * 必须改用内核导出的用户态读取 bpf_copy_from_user / probe_user_read。 */
+    user_read_p = (typeof(user_read_p))kallsyms_lookup_name("bpf_copy_from_user");
+    if (!user_read_p)
+        user_read_p = (typeof(user_read_p))kallsyms_lookup_name("probe_user_read");
+    if (!user_read_p)
+        user_read_p = (typeof(user_read_p))kallsyms_lookup_name("copy_from_kernel_nofault");
     if (!copy_to_user_p) {
         copy_to_user_p = (typeof(copy_to_user_p))kallsyms_lookup_name("raw_copy_to_user");
         c2u_raw = 1;
@@ -1578,10 +1576,10 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.4 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.5 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
-            nofault_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
+            user_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
             bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq());
 
     for (unsigned int i = 0; i < ENT_N; i++) {
@@ -1611,7 +1609,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.4-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.5-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1626,7 +1624,7 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.4 exit seq=%u head=%lu drops=%lu",
+    pr_info("[KPMMON] v6.0.5 exit seq=%u head=%lu drops=%lu",
             bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
     bw_ring_shutdown();
 }
