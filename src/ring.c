@@ -62,7 +62,8 @@ static volatile int fuse_tripped = 0;
 #define BW_CALLER_CAP    512u
 #define BW_STACK_CAP     256u
 #define BW_PATHRET_CAP   2048u
-static volatile bw_u32_t cap_caller = 0, cap_stack = 0, cap_pathret = 0;
+#define BW_NEWHOOK_CAP   256u
+static volatile bw_u32_t cap_caller = 0, cap_stack = 0, cap_pathret = 0, cap_newhook = 0;
 static volatile bw_ulong_t fuse_drop = 0;
 static volatile bw_u32_t sig_cap_kill = 0, sig_cap_exit = 0, clone_cap_thread = 0;
 static volatile bw_ulong_t prio_drop = 0;
@@ -231,6 +232,7 @@ void bw_fuse_reset(void) {
     __atomic_store_n(&cap_caller, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&cap_stack, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&cap_pathret, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&cap_newhook, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&prio_drop, 0, __ATOMIC_RELAXED);
     for (int i = 0; i < BW_DROP_CLASSES; i++)
         __atomic_store_n(&drop_class[i], 0, __ATOMIC_RELAXED);
@@ -355,6 +357,11 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         if (__atomic_add_fetch(&cap_stack, 1, __ATOMIC_RELAXED) > BW_STACK_CAP) goto out;
     } else if (type == 30) {
         if (__atomic_add_fetch(&cap_pathret, 1, __ATOMIC_RELAXED) > BW_PATHRET_CAP) goto out;
+    } else if (type == 37 || type == 38 || type == 39) {
+        /* v6.0.12: prctl/personality/kcmp 共用 cap 从回调入口移到 uid+filter 之后：
+         * 之前挂在 on_prctl 入口，全系统 bionic PR_SET_VMA 洪水秒烧完 256 配额，
+         * 目标进程的 PRCTL/PERSONALITY/KCMP 事件全部被静默吞掉。 */
+        if (__atomic_add_fetch(&cap_newhook, 1, __ATOMIC_RELAXED) > BW_NEWHOOK_CAP) goto out;
     }
     /* caps AFTER all filters so rejected signals never consume "who killed" budget */
     if (type >= 9 && type <= 14) {

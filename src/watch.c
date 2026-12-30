@@ -117,7 +117,6 @@ enum {
 #define BW_PROC_SAMPLE_CAP 512
 #define BW_PREAD_SAMPLE_CAP 256   /* v5.1: pread 采样独立 cap，256 块=16KB，不挤爆 ring */
 #define BW_PREAD_PARAM_CAP 512    /* v5.1: pread 参数事件 cap，防定点重复读耗光全局预算 */
-#define BW_NEWHOOK_CAP     256u   /* v5.4: prctl/personality/kcmp 三类新事件共用 cap（防洪水） */
 #define BW_SIG_FIRST 9
 #define BW_SIG_LAST  14
 #define EVT_SZ   128
@@ -454,7 +453,6 @@ static ulong_t dbg_openat = 0, dbg_copyfail = 0, dbg_magic = 0;
 static ulong_t dbg_fdreg = 0, dbg_readhit = 0, dbg_readsample = 0;
 static ulong_t dbg_pread_sample = 0;
 static ulong_t dbg_pread_param = 0;
-static ulong_t dbg_newhook_cap = 0;
 static ulong_t dbg_caller_cap = 0, dbg_pathret_cap = 0;
 /* CALLER/STACK/PATH_RET caps now enforced in ring.c after uid+filter (R8) */
 
@@ -1249,33 +1247,28 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
  * 都在 arg2；PR_SET_NAME 的 name 是用户指针，只记指针值不读内容）。 */
 static void on_prctl(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    if (dbg_newhook_cap >= BW_NEWHOOK_CAP) return;   /* 入口 cap：超额零锁 return */
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);              /* option */
     *(ulong_t *)&d[8] = sysarg(a, 1);               /* arg2 */
     *(ulong_t *)&d[16] = sysarg(a, 2);              /* arg3 */
     emit(BW_PRCTL, d, 24);
-    dbg_newhook_cap++;
 }
 
 /* personality(unsigned int personality) — 1 参
  * ADDR_NO_RANDOMIZE(0x0040000) = 反 ASLR；ADDR_COMPAT_LAYOUT = 反布局随机化。 */
 static void on_personality(hook_fargs1_t *a, void *ud) {
     (void)ud;
-    if (dbg_newhook_cap >= BW_NEWHOOK_CAP) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);              /* personality 值 */
     emit(BW_PERSONALITY, d, 8);
-    dbg_newhook_cap++;
 }
 
 /* kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, idx2) — 5 参
  * KCMP_VM(1)/KCMP_FILE(0) 查两进程是否共享 VM/fd — 反注入/反多开/反调试标志。 */
 static void on_kcmp(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    if (dbg_newhook_cap >= BW_NEWHOOK_CAP) return;
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)sysarg(a, 0);              /* pid1 */
@@ -1284,7 +1277,6 @@ static void on_kcmp(hook_fargs5_t *a, void *ud) {
     *(ulong_t *)&d[16] = sysarg(a, 3);              /* idx1 */
     *(ulong_t *)&d[24] = sysarg(a, 4);              /* idx2 */
     emit(BW_KCMP, d, 32);
-    dbg_newhook_cap++;
 }
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
@@ -1459,7 +1451,6 @@ static void ring_clear(void) {
     dbg_readsample = 0;
     dbg_pread_sample = 0;
     dbg_pread_param = 0;
-    dbg_newhook_cap = 0;
     dbg_caller_cap = 0;
     dbg_pathret_cap = 0;
     dbg_stack_cap = 0;
@@ -1520,7 +1511,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.11-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.12-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1586,7 +1577,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.11 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.12 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1617,7 +1608,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.11-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.12-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1637,5 +1628,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.11 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v6.0.12 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }
