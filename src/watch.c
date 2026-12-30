@@ -88,7 +88,6 @@ typedef unsigned long ulong_t;
 typedef unsigned short u16_t;
 typedef unsigned int u32_t;
 typedef unsigned char u8_t;
-extern unsigned long *sys_call_table;   /* KP_EXPORT_SYMBOL(sys_call_table) */
 
 /* ---------- 事件类型 ---------- */
 enum {
@@ -1509,7 +1508,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     user_read_p ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.7-selftest", 0);
+            emit(BW_LIFECYCLE, "v6.0.8-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1574,7 +1573,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v6.0.7 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v6.0.8 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             user_read_p ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1590,31 +1589,37 @@ void bbw_install(void) {
             pr_info("[KPMMON] resolve fail %s", ents[i].sym); miss++; continue;
         }
         found++;
-        /* v6.0.7: 只走 KP hook_syscalln -> fp_wrap_syscalln (sys_call_table 表项
-         * 指针替换，单条 64 位写 + dsb)，绝不 hook_wrap 文本补丁 —— KP d02 的
-         * hook_install/unhook 无 cpu_stop_machine，30 个热函数文本补丁/回退会 panic。 */
-        hook_err_t err = hook_syscalln(ents[i].nr, ents[i].nargs,
-                                       ents[i].before, ents[i].after, 0);
+        /* v6.0.8: 回到逐 syscall inline hook_wrap（v6.0.2/6.0.4 实测可加载；
+         * d05 的 hook_syscalln(fp_hook_wrap) 在活机上挂 4 个即 panic，
+         * el0_svc_common 单 hook 同样 panic）。4.4 的 fp_nr 项仍走 hook_syscalln。 */
+        hook_err_t err;
+        if (!regs_mode && ents[i].fp_nr) {
+            err = hook_syscalln(ents[i].fp_nr, ents[i].nargs, ents[i].before, ents[i].after, 0);
+        } else {
+            int argno = regs_mode ? 1 : ents[i].nargs;
+            err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
+        }
         if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s nr=%d", ents[i].sym, ents[i].nr); }
         else pr_info("[KPMMON] hook fail %s nr=%d err=%d", ents[i].sym, ents[i].nr, err);
     }
-    pr_info("[KPMMON] hook table=%lx (fp=%d)", (ulong_t)sys_call_table, sys_call_table ? 1 : 0);
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v6.0.7-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v6.0.8-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
-    /* 先 ring_off + 等在途回调归零，再逐项 fp_unwrap_syscalln 恢复 sys_call_table 表项；
-     * 全程无内核文本写，避免 KP d02 文本补丁竞态。 */
+    /* 先 ring_off + 等在途回调归零，再逐项拆钩子。 */
     bw_set_freeze_on_kill(0);
     bw_ring_shutdown();
     for (unsigned int i = 0; i < ENT_N; i++) {
         if (ents[i].active) {
-            unhook_syscalln(ents[i].nr, ents[i].before, ents[i].after);
+            if (!regs_mode && ents[i].fp_nr)
+                unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
+            else
+                unhook(ents[i].addr);
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v6.0.7 exit seq=%u head=%lu drops=%lu",
+    pr_info("[KPMMON] v6.0.8 exit seq=%u head=%lu drops=%lu",
             bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total());
 }
