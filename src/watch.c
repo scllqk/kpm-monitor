@@ -1484,7 +1484,7 @@ static void bw_dispatch_before(hook_fargs12_t *args, void *ud) {
     bw_disp_fill_args(args, regs_addr);
     args->local.data7 = (ulong_t)(idx + 1);
     args->skip_origin = 0;
-    e->before((hook_fargs4_t *)args, 0);
+    ((void (*)(hook_fargs4_t *, void *))e->before)((hook_fargs4_t *)args, 0);
     args->arg0 = a0; args->arg1 = a1; args->arg2 = a2; args->arg3 = a3;
 }
 static void bw_dispatch_after(hook_fargs12_t *args, void *ud) {
@@ -1500,7 +1500,7 @@ static void bw_dispatch_after(hook_fargs12_t *args, void *ud) {
     ulong_t a0 = args->arg0, a1 = args->arg1, a2 = args->arg2, a3 = args->arg3;
     bw_disp_fill_args(args, regs_addr);
     args->ret = *(ulong_t *)((char *)regs_addr);   /* regs->regs[0] = 返回值 */
-    e->after((hook_fargs4_t *)args, 0);
+    ((void (*)(hook_fargs4_t *, void *))e->after)((hook_fargs4_t *)args, 0);
     args->arg0 = a0; args->arg1 = a1; args->arg2 = a2; args->arg3 = a3;
 }
 
