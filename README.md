@@ -122,6 +122,22 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 - 信号/退出类绕过 uid 门控但受 cap/优先准入约束；极端洪水仍可能截断；
 - 32 位 compat 与 so/VMP 内部判决逻辑不在当前捕获面内。
 
+## 宿主侧 BTF 类型化解码与行为剖面（v6.0.16-host）
+
+不改内核模块、不加设备端进程：`kpmmon_show.py` 新增
+
+- `--btf <detached-btf-419 目录|.btf|vmlinux.h> [--uname $(uname -r)]`：用
+  `scllqk/Mystic-Kernel-BTF` 的 bpftool 生成 `vmlinux.h` 计算结构体成员字节偏移
+  （CONNECT 按 `sockaddr_in`/`sockaddr_un` 偏移解出 family/port/IP/UNIX path；
+  SOCKET 用 raw BTF enum 解出 `SOCK_STREAM`/`IPPROTO_TCP` 并识别
+  `SOCK_CLOEXEC|SOCK_NONBLOCK`），`kernelrelease.txt` 与 `uname -r` 不一致直接拒绝加载；
+- `--profile`：KernelTrace 风格的离线行为剖面（syscall 直方图、按 uid/pid 归并的进程与线程、
+  高频路径、每进程反调试事件链、BTF 类型化 socket 分布），支持多 dump 合并。
+
+v6.0.16 真机 dump 实测：`AF_INET(BTF) 127.0.0.1:9`、`SOCK_STREAM|SOCK_CLOEXEC`、
+`profile events=1508 uids=4 pids=7 comms=24`；`tools/test_kpmmon.py` 全通过，
+`tests/test_btf.py` 4/4 通过（含真实 detached BTF enum 门禁用例）。
+
 ## 版本
 
 当前 **v6.0.16**（2026-12-30）：8T/Mystic 4.19 真机全功能测试 81/81 PASS（加载/卸载、事件覆盖、
@@ -141,8 +157,9 @@ src/watch.c             hook、fd/rs 表、ctl0、读取通道
 src/ring.c              per-CPU 无锁 ring、dedup、双账本、cap、freeze
 src/filter.c            零锁动态入口过滤
 src/include/            watch.h / bw_ring.h / bw_filter.h
-tools/                  kpmmon_show.py / kpmmon.py / test_kpmmon.py / fixtures/
+tools/                  kpmmon_show.py / btf.py / kpmmon.py / test_kpmmon.py / fixtures/
 tests/syscall_probe.c   静态 aarch64 syscall 触发探针（覆盖 prctl/personality/ptrace/mincore/kcmp/pidfd/sigqueue/tkill/tgkill/statx/sendto）
+tests/test_btf.py      宿主侧 BTF 解析 / kernelrelease 门禁 / profile 单元测试
 KernelPatch/            编译所需头文件快照（不要修改）
 .github/workflows/      build-kpm.yml
 ```

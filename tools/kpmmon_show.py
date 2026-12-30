@@ -6,6 +6,7 @@
   python3 kpmmon_show.py after.bin --summary --maps maps.txt
   python3 kpmmon_show.py after.bin --summary-diff before.bin --maps maps.txt
   python3 kpmmon_show.py after.bin --handoff --maps maps.txt
+  python3 kpmmon_show.py after.bin --profile --btf ~/Downloads/btf-inspect/detached-btf-419 --uname $(uname -r)
   sig   - 信号/退出类（谁杀的，别加 uid）
   path  - 路径/文件类（App 在扫什么）
   read  - MAPS_SAMPLE/READ_SAMPLE 按(pid,fd)拼成可读串
@@ -35,6 +36,26 @@
   --meta-in FILE - 读取 dump --meta 生成的 meta.json（自动补 cntfrq/maps/t0）
 """
 import sys, struct, json, re, os, posixpath, datetime
+
+# Optional host-side typed decoding from detached BTF (scllqk/Mystic-Kernel-BTF).
+_BTF = None
+_BTF_LABEL = ""
+_BTF_AF = {0: "AF_UNSPEC", 1: "AF_UNIX", 2: "AF_INET", 10: "AF_INET6",
+           17: "AF_PACKET", 38: "AF_NETLINK"}
+
+
+def configure_btf(path, uname=None):
+    global _BTF, _BTF_LABEL
+    try:
+        from btf import BTF
+        _BTF = BTF(path, uname=uname)
+        _BTF_LABEL = (os.path.basename(_BTF.btf_path) if _BTF.btf_path
+                      else os.path.basename(_BTF.h_path))
+        return _BTF
+    except Exception as e:
+        print(f"--btf load failed: {e}", file=sys.stderr)
+        raise SystemExit(2)
+
 from collections import namedtuple, defaultdict, Counter
 
 T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
@@ -236,6 +257,22 @@ def decode_value(typ, d):
         fd = struct.unpack_from("<i", d, 16)[0]
         extra = ""
         if port in (27042, 0x6982): extra = " <== FRIDA-PORT"
+        if _BTF and _BTF.struct_members("sockaddr_in"):
+            off = {m[0]: m[1] for m in _BTF.struct_members("sockaddr_in")}
+            off_u = {m[0]: m[1] for m in _BTF.struct_members("sockaddr_un")}
+            fam = struct.unpack_from("<H", d, off.get("sin_family", 0))[0]
+            port_be = struct.unpack_from("<H", d, off.get("sin_port", 2))[0]
+            port = ((port_be & 0xff) << 8) | (port_be >> 8)
+            fn = _BTF_AF.get(fam, f"AF_{fam}")
+            if fam == 2:
+                aoff = off.get("sin_addr", 4)
+                ip = ".".join(str(b) for b in d[aoff:aoff + 4])
+                return f"{fn}(BTF) {ip}:{port} fd={fd}{extra}"
+            if fam == 1:
+                poff = off_u.get("sun_path[108]", 2)
+                path = d[poff:].split(b"\0")[0].decode(errors="replace")
+                return f"{fn}(BTF) {path!r} fd={fd}{extra}"
+            return f"{fn}(BTF) sockaddr={d[:16].hex()} fd={fd}{extra}"
         if fam == 2:  # AF_INET
             ip = ".".join(str(b) for b in d[4:8])
             return f"AF_INET {ip}:{port} fd={fd}{extra}"
@@ -253,6 +290,13 @@ def decode_value(typ, d):
         return f"req={req}({name}) tpid={tpid}{flag}"
     if typ in (6, 24):  # SOCKET / OPENAT2: domain,type,proto（24 当前无发出点）
         dom, ty, proto = struct.unpack_from("<III", d)
+        if _BTF:
+            dn = _BTF_AF.get(dom) or _BTF.enum_name(dom, "AF_") or f"AF_{dom}"
+            tn = _BTF.enum_name(ty & 0xFFFF, "SOCK_") or f"SOCK_{ty & 0xFFFF}"
+            fl = [s for bit, s in ((0x80000, "SOCK_CLOEXEC"), (0x800, "SOCK_NONBLOCK")) if ty & bit]
+            if fl: tn += "|" + "|".join(fl)
+            pn = _BTF.enum_name(proto, "IPPROTO_") or f"IPPROTO_{proto}"
+            return f"domain={dom}({dn}) type={ty}({tn}) proto={proto}({pn}) [BTF]"
         dn = {1:"AF_UNIX",2:"AF_INET",10:"AF_INET6",16:"AF_NETLINK"}.get(dom,str(dom))
         tn = {1:"STREAM",2:"DGRAM",3:"RAW"}.get(ty & 0xff,str(ty))
         return f"domain={dom}({dn}) type={ty}({tn}) proto={proto}"
@@ -816,11 +860,13 @@ def parse_args(argv):
     before, handoff = [], False
     cntfrq, t0 = None, None
     collapse, report = False, False
-    fp_out, meta_in = None, None
+    fp_out, meta_in, btf_path, uname, profile = None, None, None, None, False
     val_opts = {"--maps": "maps", "--summary-diff": "before", "--cntfrq": "cntfrq",
-                "--t0": "t0", "--fingerprint-out": "fp", "--meta-in": "meta"}
+                "--t0": "t0", "--fingerprint-out": "fp", "--meta-in": "meta",
+                "--btf": "btf", "--uname": "uname"}
     bool_opts = {"--jsonl": "jsonl", "--summary": "summary", "--handoff": "handoff",
-                 "--collapse-cross-cpu": "collapse", "--report": "report"}
+                 "--collapse-cross-cpu": "collapse", "--report": "report",
+                 "--profile": "profile"}
     pos = []
     i = 0
     while i < len(argv):
@@ -845,6 +891,8 @@ def parse_args(argv):
             elif dst == "t0": t0 = inline
             elif dst == "fp": fp_out = inline
             elif dst == "meta": meta_in = inline
+            elif dst == "btf": btf_path = inline
+            elif dst == "uname": uname = inline
             continue
         if a in bool_opts:
             dst = bool_opts[a]
@@ -853,6 +901,7 @@ def parse_args(argv):
             elif dst == "handoff": handoff = True
             elif dst == "collapse": collapse = True
             elif dst == "report": report = True
+            elif dst == "profile": profile = True
             i += 1; continue
         if a in ("-h", "--help"):
             print(__doc__); raise SystemExit(0)
@@ -874,12 +923,84 @@ def parse_args(argv):
     count = int(rem[1]) if len(rem) > 1 and rem[1] else 30
     target = rem[2] if len(rem) > 2 and rem[2] else None
     return (files, mode, uidf, count, target, maps_path, jsonl, summary, before, handoff,
-            cntfrq, t0, collapse, report, fp_out, meta_in)
+            cntfrq, t0, collapse, report, fp_out, meta_in, btf_path, uname, profile)
+
+def format_profile(events, btf=None, btf_label=""):
+    """KernelTrace 风格的离线行为剖面：进程/类型/路径/反调试链 + BTF 分布。"""
+    from collections import Counter
+    out = []
+    out.append("=== KPMMON PROFILE ===")
+    out.append(f"events={len(events)} uids={len(set(e.uid for e in events))} "
+               f"pids={len(set(e.pid for e in events))} comms={len(set(e.comm for e in events))}")
+    if btf:
+        out.append(f"BTF={btf_label} structs={len(btf.structs)} enums={len(btf._enum_consts)}")
+    tc = Counter(T.get(e.typ, str(e.typ)) for e in events)
+    out.append("-- syscall histogram --")
+    for k, v in tc.most_common(25):
+        out.append(f"  {k:16s} {v}")
+    pc = Counter((e.uid, e.pid) for e in events)
+    by_proc = {}
+    for e in events:
+        by_proc.setdefault((e.uid, e.pid), []).append(e)
+    out.append("-- top processes --")
+    for (uid, pid), v in pc.most_common(15):
+        evs = by_proc[(uid, pid)]
+        comms = Counter(e.comm for e in evs)
+        top = Counter(T.get(e.typ, str(e.typ)) for e in evs)
+        out.append(f"  uid={uid} pid={pid} comm={comms.most_common(1)[0][0]!r}(+{len(comms)-1} threads) "
+                   f"n={v} top={','.join(f'{k}:{n}' for k,n in top.most_common(5))}")
+    paths = Counter()
+    for e in events:
+        if e.typ in PATHTYPES and e.path:
+            paths[e.path] += 1
+        elif e.typ == 30 and e.path:
+            paths[e.path] += 1
+    out.append("-- top paths --")
+    for k, v in paths.most_common(20):
+        out.append(f"  {v:5d} {k}")
+    sig_types = {8, 32, 33, 37, 38, 39, 43, 44} | SIGTYPES
+    anti_paths = ("/proc/self/status", "/proc/self/maps", "/proc/self/task",
+                  "/proc/self/mountinfo", "/proc/self/pagemap", "/proc/net/tcp")
+    out.append("-- anti-debug chain (per uid/pid) --")
+    keys = sorted(set((e.uid, e.pid) for e in events if e.typ in sig_types or
+                      any(p in (e.path or "") for p in anti_paths)))
+    for uid, pid in keys[:20]:
+        evs = [e for e in events if e.uid == uid and e.pid == pid and
+               (e.typ in sig_types or any(p in (e.path or "") for p in anti_paths))]
+        if not evs:
+            continue
+        comm = evs[0].comm
+        out.append(f"  [{comm} uid={uid} pid={pid}]")
+        for e in evs[:24]:
+            p = f" path={e.path}" if e.path else ""
+            v = decode_value(e.typ, e.raw)
+            out.append(f"    seq={e.seq} {T.get(e.typ, e.typ)} {v[:120]}{p}")
+    if btf:
+        fam = Counter()
+        for e in events:
+            if e.typ == 19 and len(e.raw) >= 2:
+                f = struct.unpack_from("<H", e.raw)[0]
+                fam[_BTF_AF.get(f, f"AF_{f}")] += 1
+            elif e.typ == 6 and len(e.raw) >= 12:
+                d0, t0_, p0 = struct.unpack_from("<III", e.raw)
+                tn = btf.enum_name(t0_ & 0xFFFF, "SOCK_") or f"SOCK_{t0_ & 0xFFFF}"
+                fl = [s for bit, s in ((0x80000, "SOCK_CLOEXEC"), (0x800, "SOCK_NONBLOCK")) if t0_ & bit]
+                if fl: tn += "|" + "|".join(fl)
+                pn = btf.enum_name(p0, "IPPROTO_") or f"IPPROTO_{p0}"
+                fam[f"socket:{_BTF_AF.get(d0, d0)}|{tn}|{pn}"] += 1
+        out.append("-- BTF-typed socket distribution --")
+        for k, v in fam.most_common(15):
+            out.append(f"  {v:5d} {k}")
+    return "\n".join(out)
+
 
 def main():
     (files, mode, uidf, count, target,
      maps_path, jsonl, summary, before, handoff,
-     cntfrq, t0, collapse, report, fp_out, meta_in) = parse_args(sys.argv[1:])
+     cntfrq, t0, collapse, report, fp_out, meta_in,
+     btf_path, uname, profile) = parse_args(sys.argv[1:])
+    if btf_path:
+        configure_btf(btf_path, uname=uname)
     meta, maps_text = {}, None
     if meta_in:
         with open(meta_in, "r", errors="replace") as f:
@@ -921,6 +1042,9 @@ def main():
         return
     if handoff:
         print(format_handoff(events))
+        return
+    if profile:
+        print(format_profile(events, _BTF, _BTF_LABEL))
         return
     if before:
         be, _, _ = load_events(before)

@@ -55,6 +55,11 @@ jobs:
           done < /tmp/bbw-u.txt
           echo SMOKE-OK
 
+      - name: Host tools self-test (stdlib)
+        run: |
+          python3 tools/test_kpmmon.py
+          python3 -m unittest discover -s tests -p 'test_btf.py' -v
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -71,9 +76,9 @@ jobs:
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             # release 已存在(如重跑 tag)：只补 asset，不重建，避免影响已下载用户
-            gh release upload "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py --clobber
+            gh release upload "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py tools/btf.py --clobber
           else
-            gh release create "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py tools/btf.py --title "$GITHUB_REF_NAME" --generate-notes
           fi
 
   probe:

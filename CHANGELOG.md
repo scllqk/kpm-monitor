@@ -9,6 +9,14 @@ kpm-monitor 版本历史。当前版本见 README。
 > 多核洪泛 drop-new、真实 App 启动 STACK 7 帧、解码器 9 种模式、kpmmon.py 全部子命令、
 > 卸载 rc=0 无 Oops）；另行 5 轮 4 核 pin 洪泛 seq 乱序 0 次。未配置任何开机自启。
 
+- 6.0.16-host（2026-12-30，**Phase B：吸收 stackplz/KernelTrace 宿主侧优点 + 接入 Mystic-Kernel-BTF**）：
+  内核 .kpm 不变（v6.0.16 81/81 PASS 产物继续有效），仅增强宿主解码器：`tools/btf.py`
+  从 `scllqk/Mystic-Kernel-BTF` detached 产物解析 bpftool `vmlinux.h` 结构体偏移与 raw BTF
+  枚举常量，带 `kernelrelease.txt` vs `uname -r` 1:1 门禁；`tools/kpmmon_show.py` 新增
+  `--btf/--uname`（CONNECT/SOCKET 类型化解码）与 `--profile`（进程/线程归并、syscall 直方图、
+  高频路径、反调试链、BTF socket 分布）；`tests/test_btf.py` 4/4 通过，CI 增宿主工具自测步骤，
+  release 附带 `tools/btf.py`。
+
 - 6.0.16（2026-12-30，**Phase A：消除 bionic prctl 噪声 + 高水位优先准入**）：
   ① `on_prctl` 加 option 白名单，丢 `PR_SET_VMA(0x53564d41)`（bionic ~150 次/进程启动），
   只保留 dumpable/name/seccomp/no_new_privs/ptracer/pdeathsig/mm/tagged_addr 等反调试项；
