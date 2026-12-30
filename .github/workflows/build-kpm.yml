@@ -75,3 +75,23 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" kpm-monitor.kpm tools/kpmmon_show.py --title "$GITHUB_REF_NAME" --generate-notes
           fi
+
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross gcc (aarch64-linux-gnu)
+        run: |
+          sudo apt-get update -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30
+          sudo apt-get install -y -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Build static syscall_probe
+        run: |
+          aarch64-linux-gnu-gcc -O2 -static -o syscall_probe tests/syscall_probe.c
+          file syscall_probe
+      - name: Upload probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: syscall_probe
+          path: syscall_probe
+          if-no-files-found: error
+          retention-days: 7
