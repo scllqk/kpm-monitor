@@ -41,6 +41,7 @@ EVENTS = [
     (65, [22, 0xf000, 0x10000], "GETSOCKNAME", ["fd=22", "addr=0xf000"]),
     (66, [23, 0x11000, 0x12000], "GETPEERNAME", ["fd=23", "addr=0x11000"]),
     (67, [7 | (1 << 32)], "FULL_META", ["fd=7", "stream=1"]),
+    (68, [1234, 2, 1, 0], "PROCVMWRITE", ["pid=1234", "liovcnt=2"]),
 ]
 
 

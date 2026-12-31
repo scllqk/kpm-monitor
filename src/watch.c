@@ -135,7 +135,8 @@ enum {
     BW_COPY_FILE_RANGE = 64,/* copy_file_range(fd_in,off_in,fd_out,off_out,len,flags) */
     BW_GETSOCKNAME = 65,    /* getsockname(fd,addr,addrlen) */
     BW_GETPEERNAME = 66,    /* getpeername(fd,addr,addrlen) */
-    BW_FULL_META = 67       /* v7.0.8: 全量流元数据（fd,stream,path），新流/换文件时发一次 */
+    BW_FULL_META = 67,      /* v7.0.8: 全量流元数据（fd,stream,path），新流/换文件时发一次 */
+    BW_PROCVMWRITE = 68     /* v7.10.0: process_vm_writev（注入写内存方向，纯参数） */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -785,6 +786,7 @@ void bw_hook_fd_path(u32_t pid, int fd, char *out, int outlen) { fd_get(pid, fd,
 static bw_u16_t stage_of(u16_t type) {
     if (type >= 32 && type <= 34) return BW_STAGE_EXTRA;       /* SIGACTION/SIGALTSTACK/SCHEDAFF */
     if (type == 37 || type == 38 || type == 39) return BW_STAGE_EXTRA; /* PRCTL/PERSON/KCMP */
+    if (type == BW_PROCVMWRITE) return BW_STAGE_EXTRA;
     if (type >= 45 && type <= 54) return BW_STAGE_EXTRA;             /* v7.0.2 Phase 2 */
     if (type >= 55 && type <= 67) return BW_STAGE_EXTRA;             /* v7.0.3/7.0.4 内容流+数据面+FULL_META */
     if (type == 6 || type == 7 || type == 8 || type == 19 || type == 20 ||
@@ -830,6 +832,7 @@ int bw_hook_uid_wanted(u32_t uid, u16_t type) {
     case BW_MPROTECT: case BW_MMAP: case BW_IOCTL: case BW_FCNTL:
     case BW_BIND: case BW_GETSOCKOPT: case BW_ACCEPT4: case BW_SIGPROCMASK:
     case BW_WAIT4: case BW_PROCVMREAD: case BW_READ_FULL:
+    case BW_PROCVMWRITE:
     case BW_SENDMSG: case BW_RECVFROM: case BW_RECVMSG:
     case BW_READV: case BW_PREADV: case BW_PREADV2:
     case BW_SENDFILE: case BW_SPLICE: case BW_COPY_FILE_RANGE:
@@ -1896,6 +1899,11 @@ static void on_procvmread(hook_fargs6_t *a, void *ud) {
     ulong_t v[4] = { sysarg(a, 0), sysarg(a, 2), sysarg(a, 4), sysarg(a, 5) };
     emit_u64s(BW_PROCVMREAD, v, 4);
 }
+static void on_procvmwrite(hook_fargs6_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[4] = { sysarg(a, 0), sysarg(a, 2), sysarg(a, 4), sysarg(a, 5) };
+    emit_u64s(BW_PROCVMWRITE, v, 4);
+}
 /* v7.0.4 Phase 3c: 数据面/向量 IO 钩子（纯参数，不读用户 buffer） */
 static void on_sendmsg(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -2069,6 +2077,7 @@ static void on_c_readv(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_readv(a,
 static void on_c_preadv(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_preadv(a, ud)); }
 static void on_c_preadv2(hook_fargs5_t *a, void *ud) { COMPAT_GUARD(a, on_preadv2(a, ud)); }
 static void on_c_procvmread(hook_fargs6_t *a, void *ud) { COMPAT_GUARD(a, on_procvmread(a, ud)); }
+static void on_c_procvmwrite(hook_fargs6_t *a, void *ud) { COMPAT_GUARD(a, on_procvmwrite(a, ud)); }
 /* aarch32 pread64: fd, buf, count, pos_lo, pos_hi（5 参，64 位 offset 拆两个 32 位寄存器） */
 static void on_c_vec_after(hook_fargs4_t *a, void *ud) {
     if (__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) on_vec_after(a, ud);
@@ -2143,6 +2152,7 @@ static struct hook_ent ents[] = {
     {"sys_rt_sigprocmask", 4, on_sigprocmask, 0, 0, 0, 135, 0, 135, 1},
     {"sys_wait4", 4, on_wait4, 0, 0, 0, 260, 0, 260, 1},
     {"sys_process_vm_readv", 6, on_procvmread, 0, 0, 0, 270, 0, 270, 1},
+    {"sys_process_vm_writev", 6, on_procvmwrite, 0, 0, 0, 0, 0, 271, 1},
     {"sys_sendmsg", 3, on_sendmsg, 0, 0, 0, 211, 0, 211, 1},
     {"sys_recvfrom", 6, on_recvfrom, 0, 0, 0, 207, 0, 207, 1},
     {"sys_recvmsg", 3, on_recvmsg, 0, 0, 0, 212, 0, 212, 1},
@@ -2168,6 +2178,7 @@ static struct hook_ent ents[] = {
     {"__arm64_compat_sys_preadv", 5, on_c_preadv, on_c_vec_after, 0, 0, 0, 1, 69, 1},
     {"__arm64_compat_sys_preadv2", 6, on_c_preadv2, on_c_vec_after, 0, 0, 0, 1, 286, 1},
     {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 0, 1, 270, 1},
+    {"__arm64_compat_sys_process_vm_writev", 6, on_c_procvmwrite, 0, 0, 0, 0, 1, 271, 1},
     {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117, 1},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
     {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222, 1},

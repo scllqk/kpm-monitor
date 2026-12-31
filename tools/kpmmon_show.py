@@ -73,7 +73,7 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      55:"READ_FULL",
      56:"SENDMSG", 57:"RECVFROM", 58:"RECVMSG", 59:"READV", 60:"PREADV",
      61:"PREADV2", 62:"SENDFILE", 63:"SPLICE", 64:"COPY_FILE_RANGE",
-     65:"GETSOCKNAME", 66:"GETPEERNAME", 67:"FULL_META"}
+     65:"GETSOCKNAME", 66:"GETPEERNAME", 67:"FULL_META", 68:"PROCVMWRITE"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
@@ -235,7 +235,7 @@ def decode_value(typ, d):
     if typ == 53:  # WAIT4(v7.0.2): pid,status_ptr,options,rusage
         pid, st, opt, ru = struct.unpack_from("<QqQQ", d)
         return f"pid={pid} status=0x{st:x} options=0x{opt:x} rusage=0x{ru:x}"
-    if typ == 54:  # PROCVMREAD(v7.0.2): pid,liovcnt,riovcnt,flags
+    if typ in (54, 68):  # PROCVMREAD/PROCVMWRITE(v7.0.2/v7.10.0): pid,liovcnt,riovcnt,flags
         pid, li, ri, fl = struct.unpack_from("<QQQQ", d)
         return f"pid={pid} liovcnt={li} riovcnt={ri} flags=0x{fl:x}"
     if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|statxmask(4)@12|path(60)@16
@@ -1357,7 +1357,7 @@ def main():
 
     for e in events:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,41,42,43,44,45,46,47,48,49,50,51,52,53,54): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,41,42,43,44,45,46,47,48,49,50,51,52,53,54,68): continue
         print(line(e, clock=clock))
 
 if __name__ == "__main__":

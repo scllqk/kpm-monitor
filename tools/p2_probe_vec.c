@@ -20,6 +20,13 @@ int main(int argc, char **argv) {
         printf("execveat r=%ld errno=%d\n", r, errno);
         return 0;
     }
+    if (!strcmp(argv[1], "pvmw")) {
+        char src[16] = "kpmwrite-test", dst[16] = {0};
+        struct iovec li = {src, 16}, ri = {dst, 16};
+        long r = syscall(SYS_process_vm_writev, getpid(), &li, 1UL, &ri, 1UL, 0UL);
+        printf("process_vm_writev r=%ld errno=%d\n", r, errno);
+        return 0;
+    }
     if (argc < 3) return 2;
     int fd = open(argv[2], O_RDONLY);
     if (fd < 0) { perror("open"); return 1; }

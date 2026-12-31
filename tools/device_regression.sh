@@ -158,6 +158,16 @@ if [ -n "$PROBE_VEC" ]; then
     echo "$VOUT" | grep -q "sha256=$EXP" || die "$MODE sha256 mismatch (expect $EXP): $(echo "$VOUT" | grep '^===' | head -1)"
     say "$MODE: $(echo "$VOUT" | grep '^===' | head -1)"
   done
+  say "process_vm_writev"
+  sh0 "$KP kpm ctl0 kpm-monitor clear >/dev/null; \
+       $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+       su 10167 /data/local/tmp/kpm_probe_vec pvmw >/dev/null" >/dev/null || true
+  "$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix pvmw >/dev/null \
+    || die "pvmw dump failed"
+  WBIN=$(ls -t "$OUTDIR"/pvmw_*.bin 2>/dev/null | head -1)
+  WOUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$WBIN" all 2>/dev/null || true)
+  echo "$WOUT" | grep -q 'PROCVMWRITE' || die "PROCVMWRITE event missing"
+  say "pvmw: $(echo "$WOUT" | grep PROCVMWRITE | head -1)"
   sh0 "rm -f /data/local/tmp/vec_full.bin /data/local/tmp/kpm_probe_vec" >/dev/null 2>&1 || true
 fi
 
