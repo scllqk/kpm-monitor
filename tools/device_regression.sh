@@ -51,7 +51,7 @@ ST=$(sh0 "dmesg | grep -F '[KPMMON] fuse' | tail -1" || true)
 echo "$ST"
 echo "$ST" | grep -q 'seq=' || true
 echo "$ST" | grep -Eq 'commit=[1-9][0-9]*/' || die "no events committed"
-echo "$ST" | grep -q 'drops=0' || say "WARN: drops != 0"
+echo "$ST" | grep -q 'fusedrop=0' || say "WARN: fusedrop != 0"
 
 say "dump"
 mkdir -p "$OUTDIR"
