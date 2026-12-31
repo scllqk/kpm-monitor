@@ -85,15 +85,16 @@ class TestReadFull(unittest.TestCase):
 
     def test_decoder_and_reassembly(self):
         blob = b"TracerPid:\t0\nName:\tcat\n" + b"X" * 40
+        nchunks = (len(blob) + 63) // 64
         evs = b"".join(self._ev(i + 1, i * 64, i, blob[i * 64:(i + 1) * 64])
-                       for i in range((len(blob) + 63) // 64))
-        # type 23 READ 提供 fd=7 -> 路径映射
+                       for i in range(nchunks))
+        # type 23 READ 提供 fd=7 -> 路径映射（seq 连续，保证 128B stride 探测）
         rd = struct.pack("<ii", 7, len(blob)) + b"/proc/self/status"
-        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, 3, 23, 1, b"cat",
+        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, nchunks + 1, 23, 1, b"cat",
                            rd.ljust(88, b"\0"))
         # cap 标记块（len=0, flags bit31）用于截断提示
         capd = struct.pack("<iiQII", 7, 0, 128, 0, 0x80000000).ljust(88, b"\0")
-        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, 4, 55, 1, b"cat", capd)
+        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, nchunks + 2, 55, 1, b"cat", capd)
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
             f.write(evs)
             path = f.name
