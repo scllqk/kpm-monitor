@@ -167,6 +167,12 @@ static ulong_t (*copy_to_user_p)(void *, const void *, ulong_t) = 0;
 static long (*strncpy_from_user_p)(char *, const void *, long) = 0;
 static long (*bpf_cfu_p)(void *, u32_t, const void *) = 0;   /* bpf_copy_from_user: (dst,size,src)! */
 static long (*probe_ur_p)(void *, const void *, unsigned long) = 0;
+/* v7.0.2 Phase 3a: fget + d_path 反查 fd 路径（覆盖模块加载前已打开的 fd） */
+static void *(*fget_p)(unsigned int) = 0;
+static void (*fput_p)(void *) = 0;
+static char *(*d_path_p)(const void *, char *, int) = 0;
+static volatile int fdpath_on = 0;
+static ulong_t dbg_fdpath_hit = 0, dbg_fdpath_miss = 0;
 static long (*nofault_p)(void *, const void *, unsigned long) = 0;
 /* 统一读用户内存入口：签名固定 (dst,src,len)。bpf_copy_from_user 的参数顺序是
  * (dst,size,src)，直接当 (dst,src,len) 调用会把用户指针当 size，触发
@@ -497,6 +503,22 @@ bw_u32_t bw_hook_cntfrq(void) {
 }
 long bw_hook_copy_to_user(void *dst, const void *src, bw_ulong_t len) {
     return copy_to_user_p ? (long)copy_to_user_p(dst, src, len) : -1;
+}
+/* v7.0.2 Phase 3a: 用内核 fget+d_path 反查当前进程 fd 的真实路径（只读，不睡眠）。
+ * struct file 的 f_path 偏移 16（4.19 arm64: union 16B 后紧跟 struct path）。 */
+static int fd_path_lookup(int fd, char *out, int outlen) {
+    if (!fdpath_on || !fget_p || !d_path_p || !fput_p || fd < 0) return 0;
+    void *f = fget_p((unsigned int)fd);
+    if (!f) { __atomic_add_fetch(&dbg_fdpath_miss, 1, __ATOMIC_RELAXED); return 0; }
+    char buf[256];
+    char *p = d_path_p((const char *)f + 16, buf, (int)sizeof(buf));
+    fput_p(f);
+    if (!p || (ulong_t)p >= (ulong_t)-4095UL) { __atomic_add_fetch(&dbg_fdpath_miss, 1, __ATOMIC_RELAXED); return 0; }
+    int n = 0;
+    while (p[n] && n < outlen - 1 && n < 255) { out[n] = p[n]; n++; }
+    out[n] = 0;
+    if (n > 0) { __atomic_add_fetch(&dbg_fdpath_hit, 1, __ATOMIC_RELAXED); return 1; }
+    return 0;
 }
 void bw_hook_fd_path(u32_t pid, int fd, char *out, int outlen) { fd_get(pid, fd, out, outlen); }
 
@@ -894,6 +916,8 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             int rdlen = (int)sysarg(a, 2);
             fd_note_read(pid, fd, &reads, &nsamp, rdlen, &done, &last_len,
                          path, sizeof(path));
+            /* v7.0.2 Phase 3a: 表里没有的 fd（模块加载前打开/私有 fd）用 fget+d_path 反查 */
+            if (path[0] == 0 && fdpath_on) fd_path_lookup(fd, path, (int)sizeof(path));
             /* v5.5 修复：未登记路径 fd 的重复短读单独节流。
              * fd_note_read 找不到条目 → reads=0/last_len=-1，原条件
              * last_len(-1) != rdlen 恒真，每次 read 都发事件→洪水熔断。
@@ -1624,6 +1648,11 @@ void bbw_ctl(const char *args, char *out, int outlen) {
             while (*q >= '0' && *q <= '9') { m = m * 10 + (*q - '0'); q++; }
             bw_set_stage(m);
             pr_info("[KPMMON] stage mask=0x%x", bw_stage_mask());
+        } else if (arg_eq(args, "fdpath=", 7)) {
+            const char *v = args + 7;
+            int on = (v[0] == '1');
+            __atomic_store_n(&fdpath_on, on, __ATOMIC_RELEASE);
+            pr_info("[KPMMON] fdpath=%d (fget+d_path reverse lookup)", on);
         } else if (arg_eq(args, "stream=", 7)) {
             bw_stream_set(args[7] == '1');
         } else if (arg_eq(args, "freeze_on_kill=", 15)) {
@@ -1654,7 +1683,7 @@ do_status:
                 comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
                 bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
                 bw_frozen(), bw_stop_reason(), bw_stream_on(), bw_stream_bytes());
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu",
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
                 bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
@@ -1662,7 +1691,9 @@ do_status:
                 dbg_openat, dbg_copyfail, dbg_magic, dbg_fdreg, dbg_fd_evict,
                 dbg_readhit, dbg_pread_param, dbg_pread_sample,
                 bw_cap_caller(), bw_cap_pathret(), bw_cap_stack(),
-                __atomic_load_n(&dbg_prctl_noise, __ATOMIC_RELAXED));
+                __atomic_load_n(&dbg_prctl_noise, __ATOMIC_RELAXED),
+                __atomic_load_n(&dbg_fdpath_hit, __ATOMIC_RELAXED),
+                __atomic_load_n(&dbg_fdpath_miss, __ATOMIC_RELAXED));
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;
@@ -1694,6 +1725,9 @@ void bbw_install(void) {
     /* 4.19: copy_from_kernel_nofault 读用户地址会 -EFAULT(rc=-14)，
      * 必须改用内核导出的用户态读取 bpf_copy_from_user / probe_user_read。 */
     bpf_cfu_p = (typeof(bpf_cfu_p))kallsyms_lookup_name("bpf_copy_from_user");
+    fget_p = (typeof(fget_p))kallsyms_lookup_name("fget");
+    fput_p = (typeof(fput_p))kallsyms_lookup_name("fput");
+    d_path_p = (typeof(d_path_p))kallsyms_lookup_name("d_path");
     probe_ur_p = (typeof(probe_ur_p))kallsyms_lookup_name("probe_user_read");
     nofault_p = (typeof(nofault_p))kallsyms_lookup_name("copy_from_kernel_nofault");
     if (!nofault_p)
