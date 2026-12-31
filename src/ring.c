@@ -118,7 +118,7 @@ void bw_ring_init(void) {
         char *bounce = (char *)g_vzalloc_p((bw_ulong_t)BW_MAX_DRAIN_EVT * BW_EVT_SZ);
         bw_u32_t p2 = BW_PER_CPU_DEFAULT;
         struct bw_slot *slots = 0;
-        while (h && bounce && dbounce && p2 >= BW_MIN_PER_CPU) {
+        while (h && bounce && p2 >= BW_MIN_PER_CPU) {
             slots = (struct bw_slot *)g_vzalloc_p(
                 (bw_ulong_t)nr * p2 * sizeof(struct bw_slot));
             if (slots) break;
