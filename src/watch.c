@@ -521,7 +521,8 @@ static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, 
     }
     if (!slot) { rs_lock_r(h); return; }
     if (slot->pid == 0) {
-        slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0; slot->path[0] = 0;
+        slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0;
+        slot->path[0] = 0; slot->gen = 1;
     }
     /* fd 复用（close 后重新 open 指向别的文件）：路径变了就从头计 */
     {
@@ -533,6 +534,8 @@ static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, 
         }
         if (!same) {
             slot->off = 0; slot->bytes = 0;
+            slot->gen++;
+            if (slot->gen == 0) slot->gen = 1;
             for (int i = 0; i < 47; i++) { slot->path[i] = np[i]; if (!np[i]) break; }
             slot->path[47] = 0;
         }
@@ -543,6 +546,7 @@ static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, 
     if ((ulong_t)take > BW_FULL_CAP_BYTES - slot->bytes)
         take = (long)(BW_FULL_CAP_BYTES - slot->bytes);
     ulong_t base = slot->off;
+    u32_t sid = slot->gen;
     slot->off += (ulong_t)take;
     slot->bytes += (ulong_t)take;
     rs_lock_r(h);
@@ -567,7 +571,7 @@ static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, 
             *(int *)&ev[4] = blen;
             *(ulong_t *)&ev[8] = base + (ulong_t)(off_in + bo);
             *(u32_t *)&ev[16] = (u32_t)blocks;
-            *(u32_t *)&ev[20] = 0;
+            *(u32_t *)&ev[20] = sid;   /* stream id: 同一 fd 复用换文件时递增 */
             emit(BW_READ_FULL, ev, PAYLOAD);
             __atomic_add_fetch(&dbg_readfull, 1, __ATOMIC_RELAXED);
             blocks++;

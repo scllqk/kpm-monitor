@@ -1193,15 +1193,21 @@ def main():
                 fd = int(val.split("fd=")[1].split()[0])
                 hx = val.split("hex=")[1].split()[0]
                 off = seq
+                sid = 0
                 if typ == 55 and "off=" in val:
                     off = int(val.split("off=")[1].split()[0])
-                groups[(pid, fd)].append((off, seq, bytes.fromhex(hx)))
+                    if "flags=" in val:
+                        sid = int(val.split("flags=")[1].split()[0])
+                key = (pid, fd, sid) if typ == 55 else (pid, fd)
+                groups[key].append((off, seq, bytes.fromhex(hx)))
             except (IndexError, ValueError):
                 continue
         outdir = os.environ.get("KPMMON_READ_OUT")
         if outdir:
             os.makedirs(outdir, exist_ok=True)
-        for (pid, fd), chunks in sorted(groups.items()):
+        for key, chunks in sorted(groups.items()):
+            pid, fd = key[0], key[1]
+            sid = key[2] if len(key) > 2 else 0
             chunks.sort()
             blob = b"".join(c for _, _, c in chunks)
             runs, cur = [], bytearray()
@@ -1212,9 +1218,9 @@ def main():
                     if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
                     cur = bytearray()
             if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
-            print(f"=== pid={pid} fd={fd} chunks={len(chunks)} bytes={len(blob)} ===")
+            print(f"=== pid={pid} fd={fd} stream={sid} chunks={len(chunks)} bytes={len(blob)} ===")
             if outdir:
-                path = os.path.join(outdir, f"{pid}_{fd}.bin")
+                path = os.path.join(outdir, f"{pid}_{fd}_{sid}.bin")
                 with open(path, "wb") as f:
                     f.write(blob)
                 print(f"  raw -> {path}")

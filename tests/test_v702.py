@@ -89,7 +89,7 @@ class TestReadFull(unittest.TestCase):
                                       capture_output=True, text=True, check=True,
                                       env=env).stdout
                 self.assertIn("TracerPid", out2)
-                raw = open(os.path.join(td, "300_7.bin"), "rb").read()
+                raw = open(os.path.join(td, "300_7_0.bin"), "rb").read()
                 self.assertEqual(raw[:len(blob)], blob)
         finally:
             os.unlink(path)
