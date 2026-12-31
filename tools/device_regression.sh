@@ -61,6 +61,28 @@ BIN=$(ls -t "$OUTDIR"/reg_*.bin 2>/dev/null | head -1)
 [ -n "$BIN" ] && [ -s "$BIN" ] || die "dump file empty/missing"
 say "dump: $BIN ($(wc -c < "$BIN") bytes)"
 
+say "full=1 cap test"
+sh0 "$KP kpm ctl0 kpm-monitor clear >/dev/null; \
+     dd if=/dev/zero of=/data/local/tmp/reg_full.bin bs=1024 count=128 2>/dev/null; \
+     chmod 644 /data/local/tmp/reg_full.bin; \
+     $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+     $KP kpm ctl0 kpm-monitor fullpath=reg_full >/dev/null; \
+     $KP kpm ctl0 kpm-monitor fullcap=65536 >/dev/null; \
+     $KP kpm ctl0 kpm-monitor full=1 >/dev/null; \
+     su 10167 dd if=/data/local/tmp/reg_full.bin of=/dev/null bs=8192 2>/dev/null; \
+     $KP kpm ctl0 kpm-monitor full=0 >/dev/null; \
+     $KP kpm ctl0 kpm-monitor fullpath= >/dev/null; \
+     $KP kpm ctl0 kpm-monitor fullcap=0 >/dev/null; rm -f /data/local/tmp/reg_full.bin" >/dev/null || true
+"$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix full >/dev/null \
+  || die "full dump failed"
+FBIN=$(ls -t "$OUTDIR"/full_*.bin 2>/dev/null | head -1)
+[ -n "$FBIN" ] || die "full dump missing"
+READOUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$FBIN" read 2>/dev/null || true)
+echo "$READOUT" | grep -q 'bytes=65536' || die "full stream not capped at 65536"
+echo "$READOUT" | grep -q '\[TRUNCATED\]' || die "full stream truncation marker missing"
+echo "$READOUT" | grep -q 'path=/data/local/tmp/reg_full.bin' || die "full stream path missing"
+say "full stream: $(echo "$READOUT" | grep '^===' | head -1)"
+
 say "unload"
 sh0 "$KP kpm unload kpm-monitor; echo RC=\$?" | grep -q 'RC=0' || die "unload failed"
 sleep 1

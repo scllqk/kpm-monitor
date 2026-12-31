@@ -134,7 +134,8 @@ enum {
     BW_SPLICE = 63,         /* splice(fd_in,off_in,fd_out,off_out,len,flags) */
     BW_COPY_FILE_RANGE = 64,/* copy_file_range(fd_in,off_in,fd_out,off_out,len,flags) */
     BW_GETSOCKNAME = 65,    /* getsockname(fd,addr,addrlen) */
-    BW_GETPEERNAME = 66     /* getpeername(fd,addr,addrlen) */
+    BW_GETPEERNAME = 66,    /* getpeername(fd,addr,addrlen) */
+    BW_FULL_META = 67       /* v7.0.8: 全量流元数据（fd,stream,path），新流/换文件时发一次 */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -508,6 +509,7 @@ static struct rs_acc rs_table[RS_TABLE_N];
 struct full_acc { u32_t pid; int fd; u32_t gen; u32_t ph; ulong_t off; ulong_t bytes; u32_t capped; u32_t pad2; };
 static struct full_acc full_table[BW_FULL_TABLE_N];
 static ulong_t dbg_readfull = 0, dbg_readfull_cap = 0;
+static ulong_t hstream_meta_emitted = 0;   /* v7.0.8 FULL_META 事件计数（status 诊断） */
 static unsigned int rs_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (RS_TABLE_N - 1);
 }
@@ -582,7 +584,7 @@ static u32_t full_path_hash(const char *p) {
     while (p && *p) { h ^= (u8_t)*p++; h *= 16777619u; }
     return h & 0x7fffffffu;
 }
-static void full_capture(u32_t pid, int fd, u32_t ph, const char *ubuf, long n) {
+static void full_capture(u32_t pid, int fd, u32_t ph, const char *path, const char *ubuf, long n) {
     if (!full_on || !user_read_p || !ubuf || n <= 0) return;
     if (__atomic_load_n(&dbg_readfull, __ATOMIC_RELAXED) >= BW_FULL_GLOBAL_CAP) {
         __atomic_add_fetch(&dbg_readfull_cap, 1, __ATOMIC_RELAXED);
@@ -597,17 +599,40 @@ static void full_capture(u32_t pid, int fd, u32_t ph, const char *ubuf, long n) 
         if (!slot && e->pid == 0) slot = e;
     }
     if (!slot) { rs_lock_r(h); return; }
+    int new_stream = 0;
     if (slot->pid == 0) {
         slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0;
         slot->ph = ph; slot->gen = 1; slot->capped = 0;
+        new_stream = 1;
     } else if (slot->ph != ph) {
         /* fd 复用（close 后重新 open 指向别的文件）：路径哈希变了就从头计 */
         slot->off = 0; slot->bytes = 0; slot->ph = ph; slot->capped = 0;
         slot->gen++;
         if (slot->gen == 0) slot->gen = 1;
+        new_stream = 1;
     }
     u32_t fcap = __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED);
     if (fcap < 1024u) fcap = 1024u;
+    if (new_stream) {
+        /* v7.0.8: 新流首块前发 FULL_META(67) 携带路径，宿主 --read 直接按流取路径 */
+        u32_t nsid = slot->gen;
+        char meta[PAYLOAD];
+        for (int i = 0; i < PAYLOAD; i++) meta[i] = 0;
+        *(int *)&meta[0] = fd;
+        *(u32_t *)&meta[4] = nsid;
+        for (int i = 0; i < 79 && path && path[i]; i++) meta[8 + i] = path[i];
+        rs_lock_r(h);
+        emit(BW_FULL_META, meta, PAYLOAD);
+        __atomic_add_fetch(&hstream_meta_emitted, 1, __ATOMIC_RELAXED);
+        /* 重新拿锁继续走数据路径（避免在锁内 emit） */
+        rs_lock_a(h);
+        slot = 0;
+        for (int i = 0; i < 8; i++) {
+            struct full_acc *e = &full_table[(h + i) & (BW_FULL_TABLE_N - 1)];
+            if (e->pid == pid && e->fd == fd) { slot = e; break; }
+        }
+        if (!slot) { rs_lock_r(h); return; }
+    }
     if (slot->bytes >= fcap) {
         int mark = !slot->capped;
         u32_t msid = slot->gen;
@@ -634,6 +659,9 @@ static void full_capture(u32_t pid, int fd, u32_t ph, const char *ubuf, long n) 
     u32_t sid = slot->gen;
     slot->off += (ulong_t)take;
     slot->bytes += (ulong_t)take;
+    int hit_cap = 0;
+    if (slot->bytes >= fcap && !slot->capped) { slot->capped = 1; hit_cap = 1; }
+    ulong_t cap_off = slot->off;
     rs_lock_r(h);
     /* 在锁外批量读用户 buffer（256B 一次），切成 64B 块发 BW_READ_FULL */
     int blocks = 0;
@@ -661,6 +689,16 @@ static void full_capture(u32_t pid, int fd, u32_t ph, const char *ubuf, long n) 
             __atomic_add_fetch(&dbg_readfull, 1, __ATOMIC_RELAXED);
             blocks++;
         }
+    }
+    if (hit_cap) {
+        char ev[PAYLOAD];
+        for (int i = 0; i < PAYLOAD; i++) ev[i] = 0;
+        *(int *)&ev[0] = fd;
+        *(int *)&ev[4] = 0;
+        *(ulong_t *)&ev[8] = cap_off;
+        *(u32_t *)&ev[16] = 0;
+        *(u32_t *)&ev[20] = sid | 0x80000000u;   /* 正好达到 fullcap：立即发截断标记 */
+        emit(BW_READ_FULL, ev, PAYLOAD);
     }
 }
 
@@ -751,7 +789,7 @@ int bw_hook_uid_wanted(u32_t uid, u16_t type) {
     case BW_SENDMSG: case BW_RECVFROM: case BW_RECVMSG:
     case BW_READV: case BW_PREADV: case BW_PREADV2:
     case BW_SENDFILE: case BW_SPLICE: case BW_COPY_FILE_RANGE:
-    case BW_GETSOCKNAME: case BW_GETPEERNAME:
+    case BW_GETSOCKNAME: case BW_GETPEERNAME: case BW_FULL_META:
         return uid > 10000;
     default:
         return 1;
@@ -1272,7 +1310,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
      * 不再发旧的 PROC_READ/采样事件，避免同一份内容重复入库。 */
     if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
         if (fm)
-            full_capture(pid, fd, ph, (const char *)a->local.data0, n);
+            full_capture(pid, fd, ph, fp, (const char *)a->local.data0, n);
         return;
     }
 
@@ -1873,6 +1911,25 @@ static void on_c_readv(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_readv(a,
 static void on_c_preadv(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_preadv(a, ud)); }
 static void on_c_preadv2(hook_fargs5_t *a, void *ud) { COMPAT_GUARD(a, on_preadv2(a, ud)); }
 static void on_c_procvmread(hook_fargs6_t *a, void *ud) { COMPAT_GUARD(a, on_procvmread(a, ud)); }
+/* aarch32 pread64: fd, buf, count, pos_lo, pos_hi（5 参，64 位 offset 拆两个 32 位寄存器） */
+static void on_c_pread64(hook_fargs5_t *a, void *ud) {
+    (void)ud;
+    if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    int fd = (int)sysarg(a, 0);
+    ulong_t off = sysarg(a, 3) | (sysarg(a, 4) << 32);
+    *(int *)&d[0] = fd;
+    *(int *)&d[4] = (int)sysarg(a, 2);
+    *(ulong_t *)&d[8] = off;
+    if (dbg_pread_param < BW_PREAD_PARAM_CAP) {
+        emit(BW_PREAD, d, 16);
+        dbg_pread_param++;
+    }
+    a->local.data0 = sysarg(a, 1);
+    a->local.data1 = (ulong_t)fd;
+    a->local.data2 = off;
+}
 static void on_c_ptrace(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_ptrace(a, ud)); }
 static void on_c_ptrace_after(hook_fargs4_t *a, void *ud) { if (__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) on_ptrace_after(a, ud); }
 static void on_c_fstatat(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_fstatat(a, ud)); }
@@ -1945,6 +2002,7 @@ static struct hook_ent ents[] = {
     {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
     {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222},
+    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_pread_after, 0, 0, 0, 0, 1, 67},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1967,6 +2025,7 @@ static void ring_clear(void) {
     full_table_clear();
     __atomic_store_n(&dbg_readfull, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&dbg_readfull_cap, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&hstream_meta_emitted, 0, __ATOMIC_RELAXED);
 }
 
 static int arg_eq(const char *a, const char *prefix, int plen) {
@@ -2059,7 +2118,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.0.7-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.0.8-selftest", 0);
         } else {
             goto do_status;
         }
@@ -2072,7 +2131,22 @@ do_status:
                 comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
                 bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
                 bw_frozen(), bw_stop_reason(), bw_stream_on(), bw_stream_bytes());
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu readfull=%lu/%lu fullcfg=%d/%u/%u/%s ffds=%u compat=%d/%d",
+        char drop_cpu_buf[96];
+        {
+            int k = 0;
+            unsigned int nc = bw_cpu_count();
+            if (nc > 8) nc = 8;
+            for (unsigned int c = 0; c < nc && k < 90; c++) {
+                unsigned long v = (unsigned long)bw_ring_cpu_drops(c);
+                if (c) drop_cpu_buf[k++] = '/';
+                if (v == 0) { drop_cpu_buf[k++] = '0'; continue; }
+                char t[20]; int tl = 0;
+                while (v && tl < 19) { t[tl++] = (char)('0' + v % 10); v /= 10; }
+                while (tl && k < 90) drop_cpu_buf[k++] = t[--tl];
+            }
+            drop_cpu_buf[k] = 0;
+        }
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu readfull=%lu/%lu fullcfg=%d/%u/%u/%s ffds=%u compat=%d/%d fmeta=%lu drop_cpu=%s",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
                 bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
@@ -2089,7 +2163,8 @@ do_status:
                 __atomic_load_n(&full_pid, __ATOMIC_RELAXED),
                 __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED),
                 full_path_sub,
-                full_active_fds(), __atomic_load_n(&compat_on, __ATOMIC_RELAXED), compat_hooked);
+                full_active_fds(), __atomic_load_n(&compat_on, __ATOMIC_RELAXED), compat_hooked,
+                hstream_meta_emitted, drop_cpu_buf);
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;
@@ -2138,7 +2213,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.0.7 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.0.8 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -2173,7 +2248,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d compat_hooks=%d",
             found, miss, installed, compat_arm64, compat_hooked);
-    emit(BW_LIFECYCLE, "v7.0.7-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v7.0.8-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -2193,5 +2268,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.0.7 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.0.8 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }

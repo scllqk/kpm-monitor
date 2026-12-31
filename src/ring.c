@@ -536,6 +536,11 @@ bw_ulong_t bw_ring_head_total(void) {
     for (bw_u32_t c = 0; c < g_nr_cpus; c++) n += __atomic_load_n(&h[c].head, __ATOMIC_RELAXED);
     return n;
 }
+bw_ulong_t bw_ring_cpu_drops(bw_u32_t cpu) {
+    struct bw_ring_hdr *h = g_hdr;
+    if (!h || cpu >= g_nr_cpus) return 0;
+    return __atomic_load_n(&h[cpu].drops, __ATOMIC_RELAXED);
+}
 bw_ulong_t bw_ring_drops_total(void) {
     bw_ulong_t d = 0;
     struct bw_ring_hdr *h = g_hdr;

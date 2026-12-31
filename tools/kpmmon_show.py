@@ -73,7 +73,7 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      55:"READ_FULL",
      56:"SENDMSG", 57:"RECVFROM", 58:"RECVMSG", 59:"READV", 60:"PREADV",
      61:"PREADV2", 62:"SENDFILE", 63:"SPLICE", 64:"COPY_FILE_RANGE",
-     65:"GETSOCKNAME", 66:"GETPEERNAME"}
+     65:"GETSOCKNAME", 66:"GETPEERNAME", 67:"FULL_META"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
@@ -189,6 +189,10 @@ def decode_value(typ, d):
     if typ == 66:  # GETPEERNAME(v7.0.4): fd, addr*, addrlen*
         fd, addr, alen = struct.unpack_from("<QQQ", d)
         return f"fd={fd} addr=0x{addr:x} addrlen=0x{alen:x}"
+    if typ == 67:  # FULL_META(v7.0.8): fd(4)@0 | stream(4)@4 | path[80]@8
+        fd, sid = struct.unpack_from("<iI", d)
+        pth = d[8:].rstrip(b"\0").decode(errors="replace")
+        return f"fd={fd} stream={sid} path={pth}"
     if typ == 55:  # READ_FULL(v7.0.3): fd(4)|len(4)|off(u64)@8|chunk(4)@16|flags(4)@20|data[64]@24
         fd, ln = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<Q", d, 8)[0]
@@ -1050,6 +1054,15 @@ def format_profile(events, btf=None, btf_label=""):
         out.append(f"  {v:5d} {k}")
     rf = [e for e in events if e.typ == 55]
     if rf:
+        rmeta = {}
+        for e in events:
+            if e.typ == 67 and len(e.raw) >= 9:
+                try:
+                    fdm = struct.unpack_from("<i", e.raw)[0]
+                    sidm = struct.unpack_from("<I", e.raw, 4)[0]
+                except struct.error:
+                    continue
+                rmeta[(e.pid, fdm, sidm)] = e.raw[8:].rstrip(b"\0").decode(errors="replace")
         agg = {}
         for e in rf:
             try:
@@ -1069,8 +1082,10 @@ def format_profile(events, btf=None, btf_label=""):
         out.append("-- full content streams (READ_FULL) --")
         for (uid, pid, fd, sid), (n_, b_, cap_, comm_) in sorted(
                 agg.items(), key=lambda kv: -kv[1][1])[:20]:
+            sp = rmeta.get((pid, fd, sid), "")
             out.append(f"  uid={uid} pid={pid} comm={comm_!r} fd={fd} stream={sid} "
-                       f"chunks={n_} bytes={b_}" + (" [CAP]" if cap_ else ""))
+                       f"chunks={n_} bytes={b_}" + (" [CAP]" if cap_ else "") +
+                       (f" path={sp}" if sp else ""))
     sig_types = {8, 32, 33, 37, 38, 39, 43, 44} | SIGTYPES
     anti_paths = ("/proc/self/status", "/proc/self/maps", "/proc/self/task",
                   "/proc/self/mountinfo", "/proc/self/pagemap", "/proc/net/tcp")
@@ -1256,6 +1271,13 @@ def main():
                 fd_ = struct.unpack_from("<i", e.raw)[0]
                 p_ = e.raw[4:].rstrip(b"\0").decode(errors="replace")
                 if p_: fdpath[(e.pid, fd_)] = p_
+        stream_path = {}
+        for e in events:
+            if e.typ == 67 and len(e.raw) >= 9:
+                fd_ = struct.unpack_from("<i", e.raw)[0]
+                sid_ = struct.unpack_from("<I", e.raw, 4)[0]
+                p_ = e.raw[8:].rstrip(b"\0").decode(errors="replace")
+                if p_: stream_path[(e.pid, fd_, sid_)] = p_
         groups = defaultdict(list)
         caps = {}
         for e in events:
@@ -1307,7 +1329,7 @@ def main():
                     if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
                     cur = bytearray()
             if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
-            path = fdpath.get((pid, fd), "?")
+            path = stream_path.get(key) or fdpath.get((pid, fd), "?")
             print(f"=== pid={pid} fd={fd} stream={sid} path={path} chunks={len(chunks)} "
                   f"bytes={len(blob)} sha256={digest[:16]} ===")
             for a, b in gaps:

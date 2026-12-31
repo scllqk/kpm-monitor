@@ -1,4 +1,4 @@
-/* kpm-monitor v7.0.7 — large per-CPU lock-free ring (user-space drain) (128B wire format unchanged)
+/* kpm-monitor v7.0.8 — large per-CPU lock-free ring (user-space drain) (128B wire format unchanged)
  *
  * References: Linux ftrace lockless ring buffer design (producer/consumer mode),
  * BPF_MAP_TYPE_RINGBUF reserve/submit, KernelTrace kernel/src/ring.c + kapi.c,
@@ -76,6 +76,7 @@ void bw_fuse_reset(void);          /* also resets freeze/stop_reason (rule 23) *
 bw_u32_t bw_ring_seq(void);
 bw_ulong_t bw_ring_head_total(void);
 bw_ulong_t bw_ring_drops_total(void);
+bw_ulong_t bw_ring_cpu_drops(bw_u32_t cpu);
 bw_u32_t bw_fuse_commit(void);
 bw_u32_t bw_fuse_events(void);
 int  bw_fuse_tripped(void);

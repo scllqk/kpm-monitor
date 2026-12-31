@@ -40,6 +40,7 @@ EVENTS = [
     (64, [20, 0, 21, 0, 8192, 0], "COPY_FILE_RANGE", ["fd_in=20", "len=8192"]),
     (65, [22, 0xf000, 0x10000], "GETSOCKNAME", ["fd=22", "addr=0xf000"]),
     (66, [23, 0x11000, 0x12000], "GETPEERNAME", ["fd=23", "addr=0x11000"]),
+    (67, [7 | (1 << 32)], "FULL_META", ["fd=7", "stream=1"]),
 ]
 
 
@@ -92,9 +93,13 @@ class TestReadFull(unittest.TestCase):
         rd = struct.pack("<ii", 7, len(blob)) + b"/proc/self/status"
         evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, nchunks + 1, 23, 1, b"cat",
                            rd.ljust(88, b"\0"))
+        # FULL_META(67): stream 路径元数据
+        fdmeta = struct.pack("<iI", 7, 0) + b"/data/local/tmp/meta.bin"
+        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, nchunks + 2, 67, 1, b"cat",
+                           fdmeta.ljust(88, b"\0"))
         # cap 标记块（len=0, flags bit31）用于截断提示
         capd = struct.pack("<iiQII", 7, 0, 128, 0, 0x80000000).ljust(88, b"\0")
-        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, nchunks + 2, 55, 1, b"cat", capd)
+        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, nchunks + 3, 55, 1, b"cat", capd)
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
             f.write(evs)
             path = f.name
@@ -109,7 +114,7 @@ class TestReadFull(unittest.TestCase):
                                       capture_output=True, text=True, check=True,
                                       env=env).stdout
                 self.assertIn("TracerPid", out2)
-                self.assertIn("path=/proc/self/status", out2)
+                self.assertIn("path=/data/local/tmp/meta.bin", out2)
                 self.assertIn("sha256=", out2)
                 self.assertIn("[TRUNCATED] fullcap reached at off=128", out2)
                 raw = open(os.path.join(td, "300_7_0.bin"), "rb").read()
