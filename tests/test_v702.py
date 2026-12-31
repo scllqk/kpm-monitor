@@ -69,7 +69,7 @@ class TestV702(unittest.TestCase):
 class TestReadFull(unittest.TestCase):
     def _ev(self, seq, off, chunk, data):
         d = struct.pack("<iiQII", 7, len(data), off, chunk, 0) + data.ljust(64, b"\0")
-        return struct.pack("<QIIIHH16s88s", 0, 10167, 300 + seq, seq, 55, 1, b"cat", d)
+        return struct.pack("<QIIIHH16s88s", 0, 10167, 300, seq, 55, 1, b"cat", d)
 
     def test_decoder_and_reassembly(self):
         blob = b"TracerPid:\t0\nName:\tcat\n" + b"X" * 40
