@@ -511,12 +511,31 @@ def read_events(path):
     return merged, esz
 
 def load_events(paths):
-    """合并多个 dump：按 seq 升序、按 seq 去重（重叠增量段只留一条）。"""
-    by_seq, dupes, strides = {}, 0, []
-    for p in paths:
+    """合并多个 dump：按 seq 升序、按 seq 去重（重叠增量段只留一条）。
+    v7.12.0: 跨文件 seq u32 回绕 —— 按首个真实事件 ts 排序文件，再用最近 2^32 对齐各文件 seq。"""
+    files = []
+    for idx, p in enumerate(paths):
         evs, esz = read_events(p)
+        real = [e for e in evs if e.seq < 0xF0000000]
+        first_ts = real[0].ts if real else (evs[0].ts if evs else 0)
+        files.append((first_ts or 0, idx, p, esz, evs))
+    files.sort(key=lambda x: (x[0], x[1]))
+    by_seq, dupes, strides, prev_last = {}, 0, [], None
+    for _ts, _idx, p, esz, evs in files:
         strides.append((p, esz, len(evs)))
+        real = [e for e in evs if e.seq < 0xF0000000]
+        shift = 0
+        if prev_last is not None and real:
+            k = round((prev_last - real[0].seq) / float(1 << 32))
+            if k:
+                shift = int(k) << 32
+        out = []
         for e in evs:
+            out.append(e._replace(seq=e.seq + shift) if (shift and e.seq < 0xF0000000) else e)
+        reals = [e.seq for e in out if e.seq < 0xF0000000]
+        if reals:
+            prev_last = max(reals) if prev_last is None else max(prev_last, max(reals))
+        for e in out:
             if e.seq in by_seq:
                 dupes += 1
             else:

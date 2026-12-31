@@ -136,8 +136,8 @@ enum {
     BW_GETPEERNAME = 66,    /* getpeername(fd,addr,addrlen) */
     BW_FULL_META = 67,      /* v7.0.8: 全量流元数据（fd,stream,path），新流/换文件时发一次 */
     BW_PROCVMWRITE = 68,    /* v7.10.0: process_vm_writev（注入写内存方向，纯参数） */
-    BW_STACK_EXT = 69,      /* v7.11.0: 栈回溯续帧（最多再 10 帧） */
-    BW_CONTENT_RANGE = 70   /* v7.11.0: 无用户 buffer 的内容范围（sendfile/splice/copy_file_range/mmap），宿主抓取 */
+    BW_STACK_EXT = 69,      /* v7.12.0: 栈回溯续帧（最多再 10 帧） */
+    BW_CONTENT_RANGE = 70   /* v7.12.0: 无用户 buffer 的内容范围（sendfile/splice/copy_file_range/mmap），宿主抓取 */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -187,7 +187,7 @@ static volatile int compat_on = 1;  /* v7.0.7: 32 位 compat 钩子事件开关�
 static int compat_hooked = 0;       /* 已安装的 compat 钩子数 */
 static int full_match(u32_t pid, const char *path);   /* v7.0.5 前向声明 */
 static int fd_path_lookup(int fd, char *out, int outlen);   /* v7.10.0 前向声明 */
-static void content_range_emit(u32_t pid, int fd, int op, long long off, long long len);  /* v7.11.0 */
+static void content_range_emit(u32_t pid, int fd, int op, long long off, long long len);  /* v7.12.0 */
 static char full_path_sub[48]; /* v7.0.5 fullpath= 路径子串过滤（空=不过滤） */
 static volatile int full_sub_on; /* fullpath 子串是否生效（release/acquire 保护字符串读） */
 static u32_t full_pid;         /* v7.0.5 fullpid= 只采该 pid（0=全部） */
@@ -591,10 +591,6 @@ static u32_t full_path_hash(const char *p) {
 static void full_capture_ex(u32_t pid, int fd, u32_t ph, const char *path,
                             const char *ubuf, long n, long long pos) {
     if (!full_on || !user_read_p || !ubuf || n <= 0) return;
-    if (__atomic_load_n(&dbg_readfull, __ATOMIC_RELAXED) >= BW_FULL_GLOBAL_CAP) {
-        __atomic_add_fetch(&dbg_readfull_cap, 1, __ATOMIC_RELAXED);
-        return;
-    }
     unsigned int h = rs_hash(pid, fd);
     rs_lock_a(h);
     struct full_acc *slot = 0;
@@ -672,10 +668,6 @@ static void full_capture_ex(u32_t pid, int fd, u32_t ph, const char *path,
     /* 在锁外批量读用户 buffer（256B 一次），切成 64B 块发 BW_READ_FULL */
     int blocks = 0;
     for (long off_in = 0; off_in < take; off_in += 256) {
-        if (__atomic_load_n(&dbg_readfull, __ATOMIC_RELAXED) >= BW_FULL_GLOBAL_CAP) {
-            __atomic_add_fetch(&dbg_readfull_cap, 1, __ATOMIC_RELAXED);
-            break;
-        }
         int chunk = (int)(take - off_in);
         if (chunk > 256) chunk = 256;
         char tmp[256];
@@ -1048,7 +1040,7 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
     ulong_t frames[17];
     int n = 0;
     ulong_t cur = fp;
-    /* v7.11.0: FP 主链最多 17 帧（7 在 STACK，余下走 STACK_EXT 续帧事件） */
+    /* v7.12.0: FP 主链最多 17 帧（7 在 STACK，余下走 STACK_EXT 续帧事件） */
     while (n < 17 && cur >= 0x10000UL && cur < 0x800000000000UL) {
         ulong_t pair[2];
         if (user_read_p(pair, (const void *)cur, 16) != 0) break;
@@ -1291,14 +1283,14 @@ static void on_read(hook_fargs3_t *a, void *ud) {
              * 排除 maps fd（它走 type 25，避免两个采样抢同一 acc 缓冲）。
              * 总量 cap 512 条防挤爆 ring；每条 64B 连续块，格式同 MAPS_SAMPLE。 */
             if (!__atomic_load_n(&full_on, __ATOMIC_RELAXED) &&
-                !maps_match && dbg_readsample < BW_READ_SAMPLE_CAP) {
+                !maps_match && 1) {
                 int len = (int)sysarg(a, 2);
                 if (len >= 1 && len <= 8) {
                     char s[PAYLOAD];
                     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
                     ulong_t start = 0;
                     if (rs_sample(pid, fd, (const void *)sysarg(a, 1),
-                                  len, s + 16, &start, BW_READ_SAMPLE_CAP)) {
+                                  len, s + 16, &start, 0xFFFFFFFFu)) {
                         *(int *)&s[0] = fd;
                         *(int *)&s[4] = len;
                         *(ulong_t *)&s[8] = start;
@@ -1401,7 +1393,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
     char s[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
     if (rs_sample(pid, fd, (const void *)a->local.data0,
-                  (int)n, s + 24, &off, BW_PROC_SAMPLE_CAP)) {
+                  (int)n, s + 24, &off, 0xFFFFFFFFu)) {
         *(int *)&s[0] = fd;
         *(int *)&s[4] = (int)n;
         *(ulong_t *)&s[8] = off;
@@ -1609,10 +1601,8 @@ static void on_pread(hook_fargs4_t *a, void *ud) {
     *(int *)&d[0] = fd;
     *(int *)&d[4] = (int)sysarg(a, 2);   /* count */
     *(long *)&d[8] = off;                /* offset */
-    if (dbg_pread_param < BW_PREAD_PARAM_CAP) {
-        emit(BW_PREAD, d, 16);
-        dbg_pread_param++;
-    }
+    emit(BW_PREAD, d, 16);
+    dbg_pread_param++;
     /* after 采样：存 buf 指针 + offset + fd 到 local（skill 铁律：before 无条件写全） */
     a->local.data0 = sysarg(a, 1);       /* buf 指针 */
     a->local.data1 = (ulong_t)fd;
@@ -1625,13 +1615,11 @@ static void on_pread_after(hook_fargs4_t *a, void *ud) {
     if (!a->local.data0 || !user_read_p) return;
     long n = (long)a->ret;
     if (n < 64) return;   /* 只对大块读采样，短读无侦察价值 */
-    if (dbg_pread_sample >= BW_PREAD_SAMPLE_CAP) return;
     int fd = (int)a->local.data1;
     long base_off = (long)a->local.data2;
     int blocks = (int)(n / 64);
     if (blocks > 4) blocks = 4;
     for (int b = 0; b < blocks; b++) {
-        if (dbg_pread_sample >= BW_PREAD_SAMPLE_CAP) break;
         char s[PAYLOAD];
         for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
         if (user_read_p(s + 24, (const char *)a->local.data0 + b * 64, 64) != 0)
@@ -1972,7 +1960,7 @@ static void on_vec_after(hook_fargs4_t *a, void *ud) {
     full_capture_vec(getpid_p ? (u32_t)getpid_p() : 0, fd, (long)a->ret,
                      a->local.data0, (int)a->local.data2, pos);
 }
-/* v7.11.0: 无用户 buffer 的内容范围（sendfile/splice/copy_file_range/mmap）：
+/* v7.12.0: 无用户 buffer 的内容范围（sendfile/splice/copy_file_range/mmap）：
  * 钩子上下文不能睡眠（不能 kernel_read），只发路径/offset/len 元数据，
  * 由宿主（可睡眠）用 dd 抓取内容后注入 READ_FULL 流。 */
 static int fd_file_pos(int fd, long long *pos) {
@@ -2174,10 +2162,8 @@ static void on_c_pread64(hook_fargs5_t *a, void *ud) {
     *(int *)&d[0] = fd;
     *(int *)&d[4] = (int)sysarg(a, 2);
     *(ulong_t *)&d[8] = off;
-    if (dbg_pread_param < BW_PREAD_PARAM_CAP) {
-        emit(BW_PREAD, d, 16);
-        dbg_pread_param++;
-    }
+    emit(BW_PREAD, d, 16);
+    dbg_pread_param++;
     a->local.data0 = sysarg(a, 1);
     a->local.data1 = (ulong_t)fd;
     a->local.data2 = off;
@@ -2426,7 +2412,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.11.0-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.12.0-selftest", 0);
         } else {
             goto do_status;
         }
@@ -2521,7 +2507,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.11.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.12.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -2556,7 +2542,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d compat_hooks=%d",
             found, miss, installed, compat_arm64, compat_hooked);
-    emit(BW_LIFECYCLE, "v7.11.0-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v7.12.0-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -2576,5 +2562,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.11.0 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.12.0 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }

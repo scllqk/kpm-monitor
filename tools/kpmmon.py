@@ -194,10 +194,15 @@ def fetch_content_ranges(path_out, a, cap=131072, max_ranges=16):
     chunks = []
     for (ts, uid, pid, fd, op, off, ln, pth, comm) in ranges:
         take = min(ln, cap)
-        cmd = (f"dd if={shlex.quote(pth)} bs=65536 skip={off} count={take} "
-               f"iflag=skip_bytes,count_bytes status=none 2>/dev/null")
-        r = run_remote(priv(a, cmd), a.serial, a.adb, binary=True)
-        data = r.stdout if r.returncode == 0 else b""
+        data = b""
+        # v7.12.0: 路径失效/权限变化时回退到 /proc/<pid>/fd/<fd>（即使已 unlink，只要 fd 还开着）
+        for cand in (pth, f"/proc/{pid}/fd/{fd}"):
+            cmd = (f"dd if={shlex.quote(cand)} bs=65536 skip={off} count={take} "
+                   f"iflag=skip_bytes,count_bytes status=none 2>/dev/null")
+            r = run_remote(priv(a, cmd), a.serial, a.adb, binary=True)
+            if r.returncode == 0 and r.stdout:
+                data = r.stdout
+                break
         if not data:
             continue
         data = data[:take]

@@ -183,9 +183,16 @@ static bw_ulong_t bw_drain_common(char *kbuf, bw_ulong_t max, int peek, bw_ulong
                 if (!committed || committed != s->ev.seq) { blocked = 1; continue; }
             }
             if (best < 0 || (bw_u32_t)(s->ev.seq - best_seq) < 0x80000000u) {
-                best = (int)c; best_seq = s->ev.seq;
+                struct bw_evt tmp;
                 for (bw_u32_t i = 0; i < sizeof(struct bw_evt) / sizeof(bw_ulong_t); i++)
-                    ((bw_ulong_t *)&best_ev)[i] = ((bw_ulong_t *)&s->ev)[i];
+                    ((bw_ulong_t *)&tmp)[i] = ((bw_ulong_t *)&s->ev)[i];
+                if (__atomic_load_n(&s->committed, __ATOMIC_ACQUIRE) != tmp.seq) {
+                    blocked = 1;
+                    continue;
+                }
+                best = (int)c; best_seq = tmp.seq;
+                for (bw_u32_t i = 0; i < sizeof(struct bw_evt) / sizeof(bw_ulong_t); i++)
+                    ((bw_ulong_t *)&best_ev)[i] = ((bw_ulong_t *)&tmp)[i];
             }
         }
         if (blocked || best < 0) break;
@@ -373,21 +380,35 @@ static inline void daif_restore(bw_ulong_t f) {
 static bw_ulong_t bw_reserve_seq(struct bw_ring_hdr *h, bw_u32_t *seq_out) {
     bw_ulong_t f = daif_save();
     bw_u32_t seq = __atomic_add_fetch(&evt_seq, 1, __ATOMIC_RELAXED);
-    bw_ulong_t w = __atomic_load_n(&h->head, __ATOMIC_RELAXED);
-    bw_ulong_t t = __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
-    if (w - t >= g_per_cpu) {
+    for (;;) {
+        bw_ulong_t w = __atomic_load_n(&h->head, __ATOMIC_RELAXED);
+        bw_ulong_t t = __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
+        if (w - t >= g_per_cpu) {
+            bw_ulong_t expected = t;
+            if (!__atomic_compare_exchange_n(&h->tail, &expected, t + 1, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                asm volatile("yield" ::: "memory");
+                continue;
+            }
+            /* v7.12.0: drop-oldest —— 覆盖最旧槽；计入 drops/overwrite 统计 */
+            bw_u32_t c = (bw_u32_t)(h - g_hdr);
+            struct bw_slot *os = &g_slots[(bw_ulong_t)c * g_per_cpu + (w & (g_per_cpu - 1))];
+            bw_u16_t oldt = (bw_u16_t)(__atomic_load_n(&os->ev.type, __ATOMIC_RELAXED) & 0x7FFF);
+            if (oldt) bw_account_drop(oldt, 0);
+            else if (c < g_nr_cpus) __atomic_add_fetch(&h[c].drops, 1, __ATOMIC_RELAXED);
+        }
+        bw_ulong_t w2 = __atomic_fetch_add(&h->head, 1, __ATOMIC_ACQ_REL);
         daif_restore(f);
-        *seq_out = 0;
-        return (bw_ulong_t)-1;
+        *seq_out = seq;
+        return w2;
     }
-    w = __atomic_fetch_add(&h->head, 1, __ATOMIC_ACQ_REL);
-    daif_restore(f);
-    *seq_out = seq;
-    return w;
 }
 
 static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
     struct bw_slot *s = &g_slots[cpu * g_per_cpu + (w & (g_per_cpu - 1))];
+    /* v7.12.0: seqlock 写协议 —— 先清零 committed（drain 会重试/跳过），
+     * 再写事件，最后发布 seq；并发覆盖时 drain 二次校验可检测撕裂 */
+    __atomic_store_n(&s->committed, 0, __ATOMIC_RELEASE);
     bw_copy_evt(&s->ev, ev);
     __atomic_store_n(&s->committed, ev->seq, __ATOMIC_RELEASE);
 }
@@ -420,7 +441,6 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     bw_u32_t uid = 0;
     __atomic_add_fetch(&active_put, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_slots) goto out;
-    if (!bw_fuse_ok()) goto out;
     if (!(bw_stage_mask() & stage)) goto out;
     uid = (bw_u32_t)bw_hook_getuid();
     if (!bw_hook_uid_wanted(uid, type)) goto out;
@@ -437,22 +457,8 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         bw_account_drop(type, 1);
         goto out;
     }
-    if (type == 40) {
-        if (__atomic_add_fetch(&cap_caller, 1, __ATOMIC_RELAXED) > BW_CALLER_CAP) goto out;
-    } else if (type == 41) {
-        if (__atomic_add_fetch(&cap_stack, 1, __ATOMIC_RELAXED) > BW_STACK_CAP) goto out;
-    } else if (type == 30) {
-        if (__atomic_add_fetch(&cap_pathret, 1, __ATOMIC_RELAXED) > BW_PATHRET_CAP) goto out;
-    } else if (type == 37 || type == 38 || type == 39) {
-        if (__atomic_add_fetch(&cap_newhook, 1, __ATOMIC_RELAXED) > BW_NEWHOOK_CAP) goto out;
-    }
-    if (type >= 9 && type <= 14) {
-        if (__atomic_add_fetch(&sig_cap_kill, 1, __ATOMIC_RELAXED) > BW_SIG_CAP_KILL) goto out;
-    } else if (type == 12 || type == 18) {
-        if (__atomic_add_fetch(&sig_cap_exit, 1, __ATOMIC_RELAXED) > BW_SIG_CAP_EXIT) goto out;
-    } else if (type == 31) {
-        if (__atomic_add_fetch(&clone_cap_thread, 1, __ATOMIC_RELAXED) > BW_CLONE_CAP_THR) goto out;
-    }
+    /* v7.12.0: 取消采样/信号类终身硬上限；环满改为 drop-oldest + 高水位优先准入，
+     * 由 ring 容量与覆盖保护（seqlock）兜底，不再因 cap 丢证据 */
     __atomic_add_fetch(&fuse_events, 1, __ATOMIC_RELAXED);
 
     bw_u32_t pid = (bw_u32_t)bw_hook_getpid();
