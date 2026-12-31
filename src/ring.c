@@ -1,19 +1,10 @@
-/* kpm-monitor v7.0.0 — elastic chunked per-CPU lock-free ring + kthread stream drain
+/* kpm-monitor v7.0.1 — large per-CPU lock-free ring + user-space drain
  *
  * 128B wire format and global monotonic seq unchanged.
- * v6.0.16 used a fixed 2048 slot/CPU array with drop-new when full. v7.0 removes
- * high-water / drop-new by backing logical per-CPU slots with lazily allocated
- * 1024-slot chunks (preallocated free pool + kthread top-up in process context).
- * Hook writers never allocate and never sleep: they pop a chunk from the free
- * pool (short spinlock) and publish; a dedicated kthread drains seq-ordered
- * events to /data/local/tmp/.kpmmonstream and recycles drained chunks.
- *
- * Concurrency:
- *  - same-CPU seq + head reservation stays in an IRQ-off critical region
- *    (v6.0.15 fix: per-CPU slot order == seq order);
- *  - chunk acquisition happens in bw_publish (IRQs enabled), never inside IRQ-off;
- *  - only drain advances tail (CAS on committed slots), so no writer's live slot
- *    is reclaimed; a chunk is recycled only after tail passes its last slot.
+ * v7.0.1: 65536 slots/CPU contiguous ring (8T 8CPU ~68MB vzalloc), hook writes
+ * are lock-free with IRQ-off seq reservation; no kernel thread, no allocation,
+ * no spin in hook context. Consumer is user space (kpmmon.py dump), matching
+ * KernelTrace ring_try_push_irqoff / stackplz perf_mmap architecture.
  */
 #include <compiler.h>
 #include <kpmodule.h>
@@ -21,17 +12,11 @@
 #include <ksyms.h>
 #include <linux/printk.h>
 #include <linux/string.h>
-#include <asm/current.h>
-#include <linux/sched.h>
 
 #include <bw_ring.h>
 #include <bw_filter.h>
 
-struct task_struct;
-
 #define BW_MAX_DRAIN_EVT 4096u      /* bounded batch (512KB bounce buffer) */
-#define BW_STREAM_PATH  "/data/local/tmp/.kpmmonstream"
-#define BW_STREAM_FLAGS 0x441       /* O_WRONLY(1) | O_CREAT(0x40) | O_APPEND(0x400) */
 
 struct bw_dedup {
     bw_u16_t type;
@@ -53,31 +38,10 @@ struct bw_ring_hdr {
     bw_u32_t dedup_next;
 };
 
-struct bw_file;
-static int bw_daemon_fn(void *unused);
-static struct bw_file *(*g_filp_open_p)(const char *, int, unsigned int) = 0;
-static int (*g_filp_close_p)(struct bw_file *, void *) = 0;
-static long (*g_kernel_write_p)(struct bw_file *, const void *, bw_ulong_t, long *) = 0;
-static struct task_struct *(*g_kthread_create_p)(int (*)(void *), void *, int, const char *, ...) = 0;
-static int (*g_kthread_stop_p)(struct task_struct *) = 0;
-static int (*g_kthread_should_stop_p)(void) = 0;
-static int (*g_wake_up_process_p)(struct task_struct *) = 0;
-static unsigned int (*g_msleep_interruptible_p)(unsigned int) = 0;
-static const void *(*g_override_creds_p)(const void *) = 0;
-static void (*g_revert_creds_p)(const void *) = 0;
-static const void *g_writer_cred = 0;
-
 static struct bw_ring_hdr *g_hdr;
 static struct bw_slot *g_slots;              /* cpus * g_per_cpu contiguous */
 static char *g_bounce;                       /* host drain bounce */
-static char *g_daemon_bounce;                /* kthread drain bounce */
-static volatile bw_ulong_t g_daemon_writes = 0, g_daemon_events = 0;
-static volatile bw_u32_t g_cred_off = 0;
-static struct bw_file *g_stream_file;
-static long g_stream_pos = 0;
-static volatile bw_ulong_t g_stream_bytes = 0;
-static struct task_struct *g_daemon;
-static volatile int stream_on = 0;   /* 默认关闭内核线程，由 ctl0 stream=1 显式启用 */
+
 
 static bw_u32_t g_nr_cpus = 0, g_per_cpu = BW_PER_CPU_DEFAULT;
 static void *(*g_vzalloc_p)(unsigned long) = 0;
@@ -134,33 +98,10 @@ static bw_u32_t cur_cpu(void) {
     return (key - 1u) % (g_nr_cpus ? g_nr_cpus : 1u);
 }
 
-static void daemon_wake(void) {
-    if (g_wake_up_process_p && g_daemon) g_wake_up_process_p(g_daemon);
-}
-
 static void *resolve_vzalloc(void) {
     void *p = (void *)kallsyms_lookup_name("vzalloc");
     if (!p) p = (void *)kallsyms_lookup_name("vzalloc_noprof");
     return p;
-}
-
-/* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
- * /data/local/tmp (kernel_write returns -EACCES). Capture the kpatch process's
- * root cred in init (process context) and temporarily override it during writes.
- * Use KP's `task_struct_offset.cred_offset` (resolved at KPM load).
- */
-static const void *capture_kpatch_cred(void) {
-    int off = (int)task_struct_offset.cred_offset;
-    if (off <= 0 || off > 16384) return 0;
-    bw_ulong_t task = (bw_ulong_t)get_current();
-    if (!task) return 0;
-    const void *cred = *(const void * const *)((const char *)task + off);
-    if ((bw_ulong_t)cred < 0xffff000000000000UL) return 0;
-    /* kpatch exits right after load; pin cred->usage so kthread never holds a
-     * freed cred pointer in override_creds (would UAF in SELinux check). */
-    __atomic_add_fetch((int *)cred, 1, __ATOMIC_RELAXED);
-    g_cred_off = (bw_u32_t)off;
-    return cred;
 }
 
 void bw_ring_init(void) {
@@ -169,25 +110,12 @@ void bw_ring_init(void) {
     if (!nr || nr > BW_MAX_CPUS) nr = BW_MAX_CPUS;
     g_vzalloc_p = (void *(*)(unsigned long))resolve_vzalloc();
     g_vfree_p = (void (*)(const void *))kallsyms_lookup_name("vfree");
-    g_filp_open_p = (void *)kallsyms_lookup_name("filp_open");
-    g_filp_close_p = (void *)kallsyms_lookup_name("filp_close");
-    g_kernel_write_p = (void *)kallsyms_lookup_name("kernel_write");
-    g_kthread_create_p = (void *)kallsyms_lookup_name("kthread_create_on_node");
-    g_kthread_stop_p = (void *)kallsyms_lookup_name("kthread_stop");
-    g_kthread_should_stop_p = (void *)kallsyms_lookup_name("kthread_should_stop");
-    g_wake_up_process_p = (void *)kallsyms_lookup_name("wake_up_process");
-    g_msleep_interruptible_p = (void *)kallsyms_lookup_name("msleep_interruptible");
-    g_override_creds_p = (void *)kallsyms_lookup_name("override_creds");
-    g_revert_creds_p = (void *)kallsyms_lookup_name("revert_creds");
-    g_writer_cred = capture_kpatch_cred();
-
     g_nr_cpus = nr;
     g_dynamic = 0;
     if (g_vzalloc_p && g_vfree_p) {
         struct bw_ring_hdr *h = (struct bw_ring_hdr *)g_vzalloc_p(
             (bw_ulong_t)nr * sizeof(struct bw_ring_hdr));
         char *bounce = (char *)g_vzalloc_p((bw_ulong_t)BW_MAX_DRAIN_EVT * BW_EVT_SZ);
-        char *dbounce = (char *)g_vzalloc_p((bw_ulong_t)BW_MAX_DRAIN_EVT * BW_EVT_SZ);
         bw_u32_t p2 = BW_PER_CPU_DEFAULT;
         struct bw_slot *slots = 0;
         while (h && bounce && dbounce && p2 >= BW_MIN_PER_CPU) {
@@ -196,14 +124,13 @@ void bw_ring_init(void) {
             if (slots) break;
             p2 >>= 1;
         }
-        if (h && bounce && dbounce && slots) {
+        if (h && bounce && slots) {
             g_hdr = h; g_slots = slots; g_per_cpu = p2;
-            g_bounce = bounce; g_daemon_bounce = dbounce;
+            g_bounce = bounce;
             g_dynamic = 1;
         } else {
             if (h) g_vfree_p(h);
             if (bounce) g_vfree_p(bounce);
-            if (dbounce) g_vfree_p(dbounce);
             if (slots) g_vfree_p(slots);
         }
     }
@@ -211,24 +138,17 @@ void bw_ring_init(void) {
         g_nr_cpus = nr <= 8 ? nr : 8u;
         g_per_cpu = BW_MIN_PER_CPU;
         g_hdr = g_hdr_fb; g_slots = g_slots_fb;
-        g_bounce = g_bounce_fb; g_daemon_bounce = g_bounce_fb;
+        g_bounce = g_bounce_fb;
         pr_info("[KPMMON] ring static fallback cpus=%u per_cpu=%u", g_nr_cpus, g_per_cpu);
     }
     for (bw_u32_t i = 0; i < BW_MAX_CPUS; i++) cpu_mpidr_map[i] = 0;
     for (int i = 0; i < 256; i++) cpu_fast[i] = 0xff;
 
-    pr_info("[KPMMON] ring large cpus=%u per_cpu=%u bytes=%lu dynamic=%d cred=%d cred_off=%u",
+    pr_info("[KPMMON] ring large cpus=%u per_cpu=%u bytes=%lu dynamic=%d",
             g_nr_cpus, g_per_cpu,
             (bw_ulong_t)g_nr_cpus * g_per_cpu * sizeof(struct bw_slot),
-            g_dynamic, g_writer_cred ? 1 : 0, g_cred_off);
+            g_dynamic);
 
-    if (g_filp_open_p) {
-        g_stream_file = g_filp_open_p(BW_STREAM_PATH, BW_STREAM_FLAGS, 0600u);
-        if ((unsigned long)g_stream_file >= (unsigned long)-4095UL) {
-            pr_info("[KPMMON] stream open failed err=%ld", -(long)(unsigned long)g_stream_file);
-            g_stream_file = 0;
-        }
-    }
     bw_ring_reset();
     __atomic_store_n(&ring_off, 0, __ATOMIC_RELEASE);
 }
@@ -291,46 +211,6 @@ static bw_ulong_t bw_drain_common(char *kbuf, bw_ulong_t max, int peek, bw_ulong
     return written;
 }
 
-/* kthread: top up free pool in process context (vzalloc may sleep) and drain
- * committed events to /data/local/tmp/.kpmmonstream. */
-static int bw_daemon_fn(void *unused) {
-    bw_u32_t ticks = 0;
-    while (g_kthread_should_stop_p && !g_kthread_should_stop_p()) {
-        if (__atomic_load_n(&stream_on, __ATOMIC_ACQUIRE) &&
-            g_stream_file && g_kernel_write_p && !__atomic_load_n(&ring_off, __ATOMIC_ACQUIRE)) {
-            __atomic_add_fetch(&active_drain, 1, __ATOMIC_SEQ_CST);
-            bw_ulong_t n = bw_drain_common(g_daemon_bounce, BW_MAX_DRAIN_EVT, 0, 0);
-            if (n) {
-                long ret;
-                if (g_writer_cred && g_override_creds_p) g_override_creds_p(g_writer_cred);
-                ret = g_kernel_write_p(g_stream_file, g_daemon_bounce,
-                                       (bw_ulong_t)n * BW_EVT_SZ, &g_stream_pos);
-                if (g_writer_cred && g_revert_creds_p) g_revert_creds_p(0);
-                __atomic_sub_fetch(&active_drain, 1, __ATOMIC_RELEASE);
-                if (ret > 0) {
-                    __atomic_add_fetch(&g_stream_bytes, (bw_ulong_t)ret, __ATOMIC_RELAXED);
-                    __atomic_add_fetch(&g_daemon_events, n, __ATOMIC_RELAXED);
-                    __atomic_add_fetch(&g_daemon_writes, 1, __ATOMIC_RELAXED);
-                } else {
-                    pr_info("[KPMMON] stream write err=%ld", ret);
-                }
-                continue;   /* drain more without sleeping */
-            }
-            __atomic_sub_fetch(&active_drain, 1, __ATOMIC_RELEASE);
-        }
-        if (g_msleep_interruptible_p) g_msleep_interruptible_p(10);
-        if (++ticks >= 1000u) {
-            ticks = 0;
-            pr_info("[KPMMON] daemon stats events=%lu writes=%lu bytes=%lu per_cpu=%u cpus=%u",
-                    __atomic_load_n(&g_daemon_events, __ATOMIC_RELAXED),
-                    __atomic_load_n(&g_daemon_writes, __ATOMIC_RELAXED),
-                    __atomic_load_n(&g_stream_bytes, __ATOMIC_RELAXED),
-                    (unsigned)g_per_cpu, (unsigned)g_nr_cpus);
-        }
-    }
-    return 0;
-}
-
 static void do_reset(void) {
     for (bw_u32_t c = 0; c < g_nr_cpus; c++) {
         struct bw_ring_hdr *h = &g_hdr[c];
@@ -359,30 +239,14 @@ void bw_ring_reset(void) {
     __atomic_store_n(&reset_busy, 0, __ATOMIC_RELEASE);
 }
 
+/* v7.0.1: no kernel thread inside KPM on this KP/KernelSU 4.19 build
+ * (empirically caused hard resets). Consumer is user space. */
 void bw_stream_set(int on) {
-    __atomic_store_n(&stream_on, on ? 1 : 0, __ATOMIC_RELEASE);
-    if (on) {
-        if (!g_daemon && g_kthread_create_p && g_wake_up_process_p) {
-            g_daemon = g_kthread_create_p(bw_daemon_fn, 0, -1, "kpmmond");
-            if (g_daemon && (unsigned long)g_daemon >= (unsigned long)-4095UL) {
-                pr_info("[KPMMON] stream kthread failed err=%ld",
-                        -(long)(unsigned long)g_daemon);
-                g_daemon = 0;
-            } else if (g_daemon) {
-                g_wake_up_process_p(g_daemon);
-                pr_info("[KPMMON] stream kthread started file=%s", BW_STREAM_PATH);
-            }
-        }
-    } else if (g_daemon && g_kthread_stop_p) {
-        g_kthread_stop_p(g_daemon);
-        g_daemon = 0;
-        pr_info("[KPMMON] stream kthread stopped");
-    }
-    daemon_wake();
-    pr_info("[KPMMON] stream=%d", on ? 1 : 0);
+    (void)on;
+    pr_info("[KPMMON] stream=0 (user-space drain only)");
 }
-int bw_stream_on(void) { return __atomic_load_n(&stream_on, __ATOMIC_ACQUIRE); }
-bw_ulong_t bw_stream_bytes(void) { return __atomic_load_n(&g_stream_bytes, __ATOMIC_RELAXED); }
+int bw_stream_on(void) { return 0; }
+bw_ulong_t bw_stream_bytes(void) { return 0; }
 
 void bw_ring_shutdown(void) {
     __atomic_store_n(&ring_off, 1, __ATOMIC_SEQ_CST);
@@ -393,16 +257,11 @@ void bw_ring_shutdown(void) {
         asm volatile("yield" ::: "memory");
         wait++;
     }
-    if (g_kthread_stop_p && g_daemon) g_kthread_stop_p(g_daemon);
-    g_daemon = 0;
-    if (g_stream_file && g_filp_close_p) g_filp_close_p(g_stream_file, 0);
-    g_stream_file = 0;
     if (g_dynamic && g_vfree_p) {
         g_vfree_p(g_slots);
-        if (g_daemon_bounce != g_bounce) g_vfree_p(g_daemon_bounce);
         g_vfree_p(g_bounce); g_vfree_p(g_hdr);
     }
-    g_hdr = 0; g_slots = 0; g_bounce = 0; g_daemon_bounce = 0; g_dynamic = 0;
+    g_hdr = 0; g_slots = 0; g_bounce = 0; g_dynamic = 0;
 }
 
 static void fuse_trip(const char *why) {
