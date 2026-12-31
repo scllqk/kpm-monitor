@@ -187,6 +187,7 @@ static volatile int compat_on = 1;  /* v7.0.7: 32 位 compat 钩子事件开关�
 static int compat_hooked = 0;       /* 已安装的 compat 钩子数 */
 static int full_match(u32_t pid, const char *path);   /* v7.0.5 前向声明 */
 static int fd_path_lookup(int fd, char *out, int outlen);   /* v7.10.0 前向声明 */
+static void content_range_emit(u32_t pid, int fd, int op, long long off, long long len);  /* v7.11.0 */
 static char full_path_sub[48]; /* v7.0.5 fullpath= 路径子串过滤（空=不过滤） */
 static volatile int full_sub_on; /* fullpath 子串是否生效（release/acquire 保护字符串读） */
 static u32_t full_pid;         /* v7.0.5 fullpid= 只采该 pid（0=全部） */
