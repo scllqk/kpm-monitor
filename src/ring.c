@@ -77,7 +77,7 @@ static struct bw_file *g_stream_file;
 static long g_stream_pos = 0;
 static volatile bw_ulong_t g_stream_bytes = 0;
 static struct task_struct *g_daemon;
-static volatile int stream_on = 1;
+static volatile int stream_on = 0;   /* 默认关闭内核线程，由 ctl0 stream=1 显式启用 */
 
 static bw_u32_t g_nr_cpus = 0, g_per_cpu = BW_PER_CPU_DEFAULT;
 static void *(*g_vzalloc_p)(unsigned long) = 0;
@@ -229,16 +229,6 @@ void bw_ring_init(void) {
             g_stream_file = 0;
         }
     }
-    if (g_kthread_create_p && g_wake_up_process_p) {
-        g_daemon = g_kthread_create_p(bw_daemon_fn, 0, -1, "kpmmond");
-        if (g_daemon && (unsigned long)g_daemon >= (unsigned long)-4095UL) {
-            pr_info("[KPMMON] stream kthread failed err=%ld", -(long)(unsigned long)g_daemon);
-            g_daemon = 0;
-        } else if (g_daemon) {
-            g_wake_up_process_p(g_daemon);
-            pr_info("[KPMMON] stream kthread started file=%s", BW_STREAM_PATH);
-        }
-    }
     bw_ring_reset();
     __atomic_store_n(&ring_off, 0, __ATOMIC_RELEASE);
 }
@@ -371,6 +361,23 @@ void bw_ring_reset(void) {
 
 void bw_stream_set(int on) {
     __atomic_store_n(&stream_on, on ? 1 : 0, __ATOMIC_RELEASE);
+    if (on) {
+        if (!g_daemon && g_kthread_create_p && g_wake_up_process_p) {
+            g_daemon = g_kthread_create_p(bw_daemon_fn, 0, -1, "kpmmond");
+            if (g_daemon && (unsigned long)g_daemon >= (unsigned long)-4095UL) {
+                pr_info("[KPMMON] stream kthread failed err=%ld",
+                        -(long)(unsigned long)g_daemon);
+                g_daemon = 0;
+            } else if (g_daemon) {
+                g_wake_up_process_p(g_daemon);
+                pr_info("[KPMMON] stream kthread started file=%s", BW_STREAM_PATH);
+            }
+        }
+    } else if (g_daemon && g_kthread_stop_p) {
+        g_kthread_stop_p(g_daemon);
+        g_daemon = 0;
+        pr_info("[KPMMON] stream kthread stopped");
+    }
     daemon_wake();
     pr_info("[KPMMON] stream=%d", on ? 1 : 0);
 }
