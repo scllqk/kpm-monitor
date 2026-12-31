@@ -62,18 +62,19 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      6:"SOCKET", 7:"CLONE", 8:"PTRACE", 9:"KILL", 10:"TGKILL", 11:"TKILL",
      12:"EXIT_GROUP", 13:"SIGQUEUE", 14:"TGSIGQUEUE", 15:"LIFECYCLE",
      16:"READCH", 17:"CLOSE", 18:"EXIT", 19:"CONNECT", 20:"SENDTO",
-     21:"GETDENTS", 22:"STATX", 23:"READ", 24:"OPENAT2", 25:"MAPS_SAMPLE",
+     21:"GETDENTS", 22:"STATX", 23:"READ", 25:"MAPS_SAMPLE",
      26:"READ_SAMPLE", 27:"PROC_READ", 28:"DIRENT", 29:"PTRACE_RET",
      30:"PATH_RET", 31:"CLONE_THREAD",
      32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE",
-     37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER",
+     37:"PRCTL", 38:"PERSON", 40:"CALLER",
      41:"STACK", 42:"CLONE_RET", 43:"MINCORE", 44:"PIDFD_SIGNAL",
      45:"MPROTECT", 46:"MMAP", 47:"IOCTL", 48:"FCNTL", 49:"BIND",
      50:"GETSOCKOPT", 51:"ACCEPT4", 52:"SIGPROCMASK", 53:"WAIT4", 54:"PROCVMREAD",
      55:"READ_FULL",
      56:"SENDMSG", 57:"RECVFROM", 58:"RECVMSG", 59:"READV", 60:"PREADV",
      61:"PREADV2", 62:"SENDFILE", 63:"SPLICE", 64:"COPY_FILE_RANGE",
-     65:"GETSOCKNAME", 66:"GETPEERNAME", 67:"FULL_META", 68:"PROCVMWRITE"}
+     65:"GETSOCKNAME", 66:"GETPEERNAME", 67:"FULL_META", 68:"PROCVMWRITE",
+     69:"STACK_EXT", 70:"CONTENT_RANGE"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
@@ -107,6 +108,21 @@ Event = namedtuple("Event",
     defaults=(b"", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, (), 0,
               (), 0, 0, 0, 0, 0, 0))
 
+def _stack_val(d, frames=None):
+    if len(d) < 24:
+        return ""
+    tag, spid = struct.unpack_from("<iI", d)
+    pc, lr = struct.unpack_from("<QQ", d, 8)
+    cnt = d[80] if len(d) > 80 else 0
+    mode = d[81] if len(d) > 81 else 0
+    if frames is None:
+        frames = struct.unpack_from("<7Q", d, 24)[:min(cnt, 7)]
+    nm = CALLER_TAGS.get(tag, str(tag))
+    fr = ",".join(f"0x{x:x}" for x in frames)
+    src = "sp-scan" if mode else "fp"
+    return (f"stack={nm}({tag}) pid={spid} pc=0x{pc:x} lr=0x{lr:x} "
+            f"mode={src} count={len(frames)} frames=[{fr}]")
+
 def decode_value(typ, d):
     if typ in PATHTYPES | {15}:
         return d.rstrip(b"\0").decode(errors="replace")
@@ -134,17 +150,19 @@ def decode_value(typ, d):
         path = d[24:].split(b"\0")[0].decode(errors="replace")
         nm = CALLER_TAGS.get(tag, str(tag))
         return f"caller={nm} pc=0x{pc:x} lr=0x{lr:x} path={path}"
-    if typ == 41:  # STACK(v6.0): tag(4)|pid(4)@4|pc(8)@8|lr(8)@16|7 frames(8)@24|count(1)@80
-        tag, spid = struct.unpack_from("<iI", d)
-        pc, lr = struct.unpack_from("<QQ", d, 8)
-        cnt = d[80] if len(d) > 80 else 0
-        mode = d[81] if len(d) > 81 else 0   # 0=fp-chain, 1=sp-scan fallback
-        frames = struct.unpack_from("<7Q", d, 24)[:min(cnt, 7)]
-        nm = CALLER_TAGS.get(tag, str(tag))
+    if typ == 41:  # STACK(v6/v7.11): tag(4)|pid(4)@4|pc(8)@8|lr(8)@16|7 frames(8)@24|count@80|mode@81
+        return _stack_val(d)
+    if typ == 69:  # STACK_EXT(v7.11): tag(4)|count(4)@4|10 frames@8
+        tag, cnt = struct.unpack_from("<iI", d)
+        frames = struct.unpack_from("<10Q", d, 8)[:min(cnt, 10)]
         fr = ",".join(f"0x{x:x}" for x in frames)
-        src = "sp-scan" if mode else "fp"
-        return (f"stack={nm}({tag}) pid={spid} pc=0x{pc:x} lr=0x{lr:x} "
-                f"mode={src} count={cnt} frames=[{fr}]")
+        return f"STACK_EXT count={cnt} frames=[{fr}]"
+    if typ == 70:  # CONTENT_RANGE(v7.11): fd(4)@0|op(4)@4|offset(8)@8|len(8)@16|path[64]@24
+        fd, op = struct.unpack_from("<ii", d)
+        off, ln = struct.unpack_from("<QQ", d, 8)
+        pth = d[24:].rstrip(b"\0").decode(errors="replace")
+        OPS = {1: "sendfile", 2: "splice", 3: "copy_file_range", 4: "mmap"}
+        return f"op={OPS.get(op, op)} fd={fd} offset={off} len={ln} path={pth}"
     if typ == 42:  # CLONE_RET(v6.0): child_pid(4)@0|parent_pid(4)@4|flags(8)@8
         child, parent = struct.unpack_from("<ii", d)
         flags = struct.unpack_from("<Q", d, 8)[0]
@@ -293,15 +311,6 @@ def decode_value(typ, d):
         if val & 0x0200000: flags.append("READ_IMPLIES_EXEC")
         note = " <== ANTI-ASLR" if val & 0x0040000 else ""
         return f"personality=0x{val:x} [{'|'.join(flags) or 'default'}]{note}"
-    if typ == 39:  # KCMP: pid1(4)@0 | pid2(4)@4 | type(4)@8 | idx1(8)@16 | idx2(8)@24
-        pid1, pid2, ktype = struct.unpack_from("<ii i", d)
-        idx1 = struct.unpack_from("<Q", d, 16)[0]
-        idx2 = struct.unpack_from("<Q", d, 24)[0]
-        KT = {0:"KCMP_FILE", 1:"KCMP_VM", 2:"KCMP_FILES", 3:"KCMP_FS", 4:"KCMP_SIGHAND",
-              5:"KCMP_SYSVSEM", 6:"KCMP_IO", 7:"KCMP_EPOLL_TFD"}
-        kname = KT.get(ktype, str(ktype))
-        flag = " <== ANTI-INJECT(shared VM?)" if ktype == 1 and pid1 != pid2 else ""
-        return f"pid1={pid1} pid2={pid2} type={kname} idx1={idx1} idx2={idx2}{flag}"
     if typ == 36:  # PREAD_SAMPLE: fd(4)|len(4)|off(8)|content(64)@24
         fd, ln = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<q", d, 8)[0]
@@ -382,7 +391,7 @@ def decode_value(typ, d):
         name = d[8:].rstrip(b"\0").decode(errors="replace")
         flag = " <== TRACEME(anti-debug self-check)" if req == 0 else ""
         return f"req={req}({name}) tpid={tpid}{flag}"
-    if typ in (6, 24):  # SOCKET / OPENAT2: domain,type,proto（24 当前无发出点）
+    if typ == 6:  # SOCKET: domain,type,proto
         dom, ty, proto = struct.unpack_from("<III", d)
         if _BTF:
             dn = _BTF_AF.get(dom) or _BTF.enum_name(dom, "AF_") or f"AF_{dom}"
@@ -468,16 +477,38 @@ def read_events(path):
     if esz == 64:
         print("提示: 旧版 64B 事件格式，新事件类型解码可能不全", file=sys.stderr)
     out = []
+    prev_seq = None
+    wrap_add = 0
     for i in range(len(b) // esz):
         o = i * esz
-        ts, uid, pid, seq, rtyp, n = struct.unpack_from("<QIIIHH", b, o)
+        ts, uid, pid, rseq, rtyp, n = struct.unpack_from("<QIIIHH", b, o)
+        # v7.11.0: uint32 seq 回绕处理（单文件内倒退 >1G 视为回绕，+2^32）
+        if (prev_seq is not None and rseq < prev_seq and
+                (prev_seq - rseq) > 0x40000000 and rseq < 0x40000000 and
+                rseq < 0xF0000000):
+            wrap_add += (1 << 32)
+        prev_seq = rseq
+        seq = rseq if rseq >= 0xF0000000 else rseq + wrap_add
         compat = 1 if (rtyp & 0x8000) else 0   # v7.0.9: type bit15 = 32 位 compat 任务
         typ = rtyp & 0x7FFF
         d = b[o+40:o+esz]
         comm = b[o+24:o+40].rstrip(b"\0").decode(errors="replace")
         val = decode_value(typ, d)
         out.append(Event(ts, uid, pid, seq, typ, n, comm, val, d, compat=compat, **_meta(typ, d)))
-    return out, esz
+    # v7.11.0: STACK_EXT(69) 合并进紧邻的 STACK(41) 事件（最多 17 帧）
+    merged = []
+    for e in out:
+        if (e.typ == 69 and len(e.raw) >= 8 and merged and
+                merged[-1].typ == 41 and merged[-1].pid == e.pid and
+                len(merged[-1].frames) < 17):
+            _tag, cnt = struct.unpack_from("<iI", e.raw)
+            extra = struct.unpack_from("<10Q", e.raw, 8)[:min(cnt, 10)]
+            prev = merged[-1]
+            fr = tuple(prev.frames) + extra
+            merged[-1] = prev._replace(frames=fr, val=_stack_val(prev.raw, fr))
+            continue
+        merged.append(e)
+    return merged, esz
 
 def load_events(paths):
     """合并多个 dump：按 seq 升序、按 seq 去重（重叠增量段只留一条）。"""
@@ -557,7 +588,18 @@ def resolve_events(events, maps):
             ps = maps.resolve(e.pc)
             ls = maps.resolve(e.lr)
             val = _subst_addr(_subst_addr(e.val, "pc", e.pc, ps), "lr", e.lr, ls)
-            out.append(e._replace(val=val, pc_sym=ps, lr_sym=ls))
+            e2 = e._replace(val=val, pc_sym=ps, lr_sym=ls)
+            if e.typ == 41 and e.frames:
+                keep = tuple(f for f in e.frames if maps.resolve(f))
+                if keep and len(keep) != len(e.frames):
+                    e2 = e2._replace(frames=keep, val=_stack_val(e.raw, keep))
+            out.append(e2)
+        elif e.typ == 41 and e.frames and maps is not None:
+            keep = tuple(f for f in e.frames if maps.resolve(f))
+            if keep and len(keep) != len(e.frames):
+                out.append(e._replace(frames=keep, val=_stack_val(e.raw, keep)))
+            else:
+                out.append(e)
         else:
             out.append(e)
     return out
@@ -1357,7 +1399,7 @@ def main():
 
     for e in events:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,41,42,43,44,45,46,47,48,49,50,51,52,53,54,68): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,41,42,43,44,45,46,47,48,49,50,51,52,53,54,68): continue
         print(line(e, clock=clock))
 
 if __name__ == "__main__":

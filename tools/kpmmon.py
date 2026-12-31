@@ -149,6 +149,67 @@ def cmd_status(a):
     r = run_remote(remote, a.serial, a.adb)
     return show_result(r)
 
+def fetch_content_ranges(path_out, a, cap=131072, max_ranges=16):
+    """v7.11.0: 解析 dump 里的 CONTENT_RANGE(70) 事件，用 dd 抓取文件范围并
+    以合成 FULL_META(67)+READ_FULL(55) 事件（seq 0xf0000000+）附回 dump，
+    使 --read 直接看到 sendfile/splice/copy_file_range/mmap 的内容。"""
+    try:
+        raw = open(path_out, "rb").read()
+    except OSError:
+        return 0
+    if len(raw) < 128 or len(raw) % 128:
+        return 0
+    ranges = []
+    for o in range(0, len(raw), 128):
+        ts, uid, pid, seq, rtyp, n = struct.unpack_from("<QIIIHH", raw, o)
+        typ = rtyp & 0x7FFF
+        if typ != 70:
+            continue
+        d = raw[o+40:o+128]
+        fd, op = struct.unpack_from("<ii", d)
+        off, ln = struct.unpack_from("<QQ", d, 8)
+        pth = d[24:].rstrip(b"\0").decode(errors="replace")
+        comm = raw[o+24:o+40]
+        if not pth.startswith("/") or ln <= 0:
+            continue
+        ranges.append((ts, uid, pid, fd, op, off, ln, pth, comm))
+        if len(ranges) >= max_ranges:
+            break
+    if not ranges:
+        return 0
+    seq_ctr = 0
+    fetched = 0
+    total = 0
+    chunks = []
+    for (ts, uid, pid, fd, op, off, ln, pth, comm) in ranges:
+        take = min(ln, cap)
+        cmd = (f"dd if={shlex.quote(pth)} bs=65536 skip={off} count={take} "
+               f"iflag=skip_bytes,count_bytes status=none 2>/dev/null")
+        r = run_remote(priv(a, cmd), a.serial, a.adb, binary=True)
+        data = r.stdout if r.returncode == 0 else b""
+        if not data:
+            continue
+        data = data[:take]
+        fetched += 1
+        total += len(data)
+        sid = 0x40000000 | (fetched & 0xFFFF)
+        seq0 = 0xF0000000 + (seq_ctr & 0xFFFFF)
+        meta = struct.pack("<iI", fd, sid) + pth.encode(errors="replace")[:79].ljust(80, b"\0")
+        chunks.append(struct.pack("<QIIIHH16s88s", ts, uid, pid, seq0, 67, 1, comm, meta[:88]))
+        seq_ctr += 1
+        for coff in range(0, len(data), 64):
+            blk = data[coff:coff+64]
+            d = (struct.pack("<iiQII", fd, len(blk), off + coff, coff // 64, sid)
+                 + blk).ljust(88, b"\0")
+            chunks.append(struct.pack("<QIIIHH16s88s", ts, uid, pid,
+                                      0xF0000000 + (seq_ctr & 0xFFFFF), 55, 1, comm, d[:88]))
+            seq_ctr += 1
+    if chunks:
+        with open(path_out, "ab") as f:
+            f.write(b"".join(chunks))
+        print(f"# content fetched: {fetched} range(s), {total} bytes -> {path_out}", flush=True)
+    return total
+
 def _snapshot(a, path, label):
     os.makedirs(a.output_dir, exist_ok=True)
     remote = priv(a, f"touch {shlex.quote(path)}; cat {shlex.quote(path)}")
@@ -165,6 +226,11 @@ def _snapshot(a, path, label):
             f.write(r.stdout)
         written.append(path_out)
         print(f"{path_out}  {len(r.stdout)} bytes  ({len(r.stdout) // 128} x128B)")
+        if getattr(a, "fetch", True) and r.stdout:
+            try:
+                fetch_content_ranges(path_out, a)
+            except Exception as e:
+                print(f"# content fetch skipped: {e}", file=sys.stderr)
         if getattr(a, "meta", False):
             write_meta(a, path_out, r.stdout)
         if i + 1 < a.repeat and a.interval > 0:
@@ -243,6 +309,11 @@ def cmd_watch(a):
                 if st:
                     hdr += f"  seq={st[1]}..{st[2]} n={st[0]}"
                 print(hdr, flush=True)
+                if getattr(a, "fetch", True):
+                    try:
+                        fetch_content_ranges(path_out, a)
+                    except Exception:
+                        pass
                 out = subprocess.run([sys.executable, SHOW_PY, path_out, a.mode],
                                      capture_output=True, text=True).stdout
                 for ln in out.splitlines():
@@ -307,6 +378,8 @@ def build_parser():
         sp.add_argument("--maps", default=None, help="可选 /proc/<pid>/maps 或 tombstone 路径写入 meta")
         sp.add_argument("--cntfrq", type=int, default=None, help="可选 cntfrq Hz 覆盖 meta 中的解析值")
         sp.add_argument("--t0", default=None, help="可选相对时间基准（Unix 秒/ISO8601）写入 meta")
+        sp.add_argument("--no-fetch", dest="fetch", action="store_false",
+                        help="不抓取 CONTENT_RANGE（sendfile/splice/copy_file_range/mmap）内容")
         return sp
 
     pd = snapshot_opts(sub.add_parser("dump", help="增量排空内核 ring 到时间戳 .bin"),
@@ -344,6 +417,8 @@ def build_parser():
     pw.add_argument("--max", type=int, default=0, help="最多轮询次数（0=无限）")
     pw.add_argument("--prefix", default="watch")
     pw.add_argument("--filter", default="", help="只输出匹配该正则的解码行")
+    pw.add_argument("--no-fetch", dest="fetch", action="store_false",
+                    help="不抓取 CONTENT_RANGE 内容")
     pw.add_argument("-o", "--output-dir", default=os.path.expanduser("~/Downloads/kpmmon_watch"))
     pw.set_defaults(func=cmd_watch)
 

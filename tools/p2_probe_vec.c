@@ -8,8 +8,14 @@
 #include <fcntl.h>
 #include <sys/uio.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/mman.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#include <sys/sendfile.h>
 #include <string.h>
 #include <errno.h>
 
@@ -18,6 +24,37 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "execveat")) {
         long r = syscall(SYS_execveat, AT_FDCWD, "/nonexistent_kpm_probe", NULL, NULL, 0);
         printf("execveat r=%ld errno=%d\n", r, errno);
+        return 0;
+    }
+    if (!strcmp(argv[1], "sendfile") || !strcmp(argv[1], "copyrange") ||
+        !strcmp(argv[1], "splice") || !strcmp(argv[1], "mmap")) {
+        if (argc < 3) return 2;
+        int fd = open(argv[2], O_RDONLY);
+        if (fd < 0) { perror("open"); return 1; }
+        struct stat st; if (fstat(fd, &st) != 0) { close(fd); return 1; }
+        size_t sz = (size_t)st.st_size;
+        long r = -1;
+        if (!strcmp(argv[1], "sendfile")) {
+            int sp[2]; if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) { close(fd); return 1; }
+            r = sendfile(sp[0], fd, NULL, sz);
+            char tmp[4096]; while (read(sp[1], tmp, sizeof tmp) > 0) {}
+            close(sp[0]); close(sp[1]);
+        } else if (!strcmp(argv[1], "copyrange")) {
+            int out = open("/data/local/tmp/vec_copy.bin", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (out < 0) { close(fd); return 1; }
+            r = syscall(SYS_copy_file_range, fd, NULL, out, NULL, sz, 0U);
+            close(out);
+        } else if (!strcmp(argv[1], "splice")) {
+            int pp[2]; if (pipe(pp) != 0) { close(fd); return 1; }
+            r = syscall(SYS_splice, fd, NULL, pp[1], NULL, sz, 0U);
+            char tmp[4096]; while (read(pp[0], tmp, sizeof tmp) > 0) {}
+            close(pp[0]); close(pp[1]);
+        } else {
+            void *m = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+            r = (m == MAP_FAILED) ? -1 : (long)(*(volatile char *)m);
+        }
+        printf("%s r=%ld\n", argv[1], r);
+        close(fd);
         return 0;
     }
     if (!strcmp(argv[1], "pvmw")) {

@@ -148,3 +148,46 @@ class TestReadFull(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestV711(unittest.TestCase):
+    def _ev(self, typ, seq, payload, pid=4242):
+        d = payload.ljust(88, b"\0")
+        return struct.pack("<QIIIHH16s88s", 0, 10167, pid, seq, typ, 1, b"probe", d)
+
+    def test_stack_ext_merge_and_maps_filter(self):
+        frames7 = [0x1000 + i * 16 for i in range(7)]
+        p41 = struct.pack("<iIQQ", 1, 4242, 0x1000, 0x1000) + struct.pack("<7Q", *frames7)
+        p41 += bytes([7, 0]) + b"\0" * 6
+        extra = [0x2000, 0x2010]
+        p69 = struct.pack("<iI", 1, 2) + struct.pack("<10Q", *(extra + [0] * 8))
+        blob = self._ev(41, 1, p41) + self._ev(69, 2, p69)
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(blob); path = f.name
+        try:
+            out = subprocess.run([sys.executable, SHOW, path, "all"],
+                                 capture_output=True, text=True, check=True).stdout
+        finally:
+            os.unlink(path)
+        self.assertIn("count=9", out)
+        self.assertIn("0x2010", out)
+
+    def test_content_range_decoder(self):
+        p = struct.pack("<iiQQ", 5, 1, 4096, 8192) + b"/data/local/tmp/x.bin"
+        blob = self._ev(70, 1, p)
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(blob); path = f.name
+        try:
+            out = subprocess.run([sys.executable, SHOW, path, "all"],
+                                 capture_output=True, text=True, check=True).stdout
+        finally:
+            os.unlink(path)
+        self.assertIn("op=sendfile", out)
+        self.assertIn("offset=4096", out)
+        self.assertIn("path=/data/local/tmp/x.bin", out)
+
+    def test_types_removed_openat2_kcmp(self):
+        self.assertNotIn(24, ks.T)
+        self.assertNotIn(39, ks.T)
+        self.assertEqual(ks.T.get(69), "STACK_EXT")
+        self.assertEqual(ks.T.get(70), "CONTENT_RANGE")

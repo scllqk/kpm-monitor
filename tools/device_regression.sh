@@ -158,6 +158,29 @@ if [ -n "$PROBE_VEC" ]; then
     echo "$VOUT" | grep -q "sha256=$EXP" || die "$MODE sha256 mismatch (expect $EXP): $(echo "$VOUT" | grep '^===' | head -1)"
     say "$MODE: $(echo "$VOUT" | grep '^===' | head -1)"
   done
+  say "content-range fetch (sendfile/copy_file_range/splice/mmap)"
+  for CMODE in sendfile copyrange splice mmap; do
+    sh0 "dd if=/dev/zero of=/data/local/tmp/vec_full.bin bs=1000 count=100 2>/dev/null; \
+         chmod 644 /data/local/tmp/vec_full.bin; \
+         $KP kpm ctl0 kpm-monitor clear >/dev/null; \
+         $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullpath=vec_full >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullcap=131072 >/dev/null; \
+         $KP kpm ctl0 kpm-monitor full=1 >/dev/null; \
+         su 10167 /data/local/tmp/kpm_probe_vec $CMODE /data/local/tmp/vec_full.bin >/dev/null; \
+         $KP kpm ctl0 kpm-monitor full=0 >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullpath= >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullcap=0 >/dev/null; rm -f /data/local/tmp/vec_copy.bin" >/dev/null || true
+    "$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix "cr_$CMODE" >/dev/null \
+      || die "cr $CMODE dump failed"
+    CBIN=$(ls -t "$OUTDIR"/cr_${CMODE}_*.bin 2>/dev/null | head -1)
+    COUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$CBIN" all 2>/dev/null || true)
+    echo "$COUT" | grep -q 'CONTENT_RANGE' || die "$CMODE CONTENT_RANGE event missing"
+    ROUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$CBIN" read 2>/dev/null || true)
+    echo "$ROUT" | grep -q 'bytes=100000' || die "$CMODE fetched content incomplete: $(echo "$ROUT" | grep '^===' | head -2)"
+    echo "$ROUT" | grep -q "sha256=$EXP" || die "$CMODE fetched sha mismatch (expect $EXP)"
+    say "$CMODE: $(echo "$ROUT" | grep '^===' | head -1)"
+  done
   say "process_vm_writev"
   sh0 "$KP kpm ctl0 kpm-monitor clear >/dev/null; \
        $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \

@@ -95,7 +95,7 @@ enum {
     BW_SOCKET, BW_CLONE_PROC, BW_PTRACE, BW_KILL, BW_TGKILL, BW_TKILL,
     BW_EXIT_GROUP, BW_SIGQUEUE, BW_TGSIGQUEUE, BW_LIFECYCLE, BW_READCH,
     BW_CLOSE = 17, BW_EXIT, BW_CONNECT, BW_SENDTO, BW_GETDENTS, BW_STATX,
-    BW_READ, BW_OPENAT2, BW_READS = 25, BW_READ_SAMPLE = 26,
+    BW_READ = 23, BW_READS = 25, BW_READ_SAMPLE = 26,
     BW_PROC_READ = 27, BW_DIRENT = 28, BW_PTRACE_RET = 29,
     BW_PATH_RET = 30,  /* v5.0 #4: 路径类 syscall 的返回值（检测是否命中） */
     BW_CLONE_THREAD = 31,  /* v5.0 #5: 线程创建（CLONE_THREAD），看检测线程诞生 */
@@ -106,7 +106,6 @@ enum {
     BW_PREAD_SAMPLE = 36,  /* v5.1: pread64 内容采样（大块 64B 分块，独立 cap） */
     BW_PRCTL = 37,         /* v5.4: prctl — PR_SET_DUMPABLE/PR_SET_NAME/PR_SET_SECCOMP（壳改自身状态逃避检测） */
     BW_PERSONALITY = 38,   /* v5.4: personality — ADDR_NO_RANDOMIZE（反 ASLR/反模拟器） */
-    BW_KCMP = 39,           /* v5.4: kcmp — KCMP_VM/KCMP_FILE（反注入/反多开查共享资源） */
     BW_CALLER = 40,         /* v5.7: 路径类 syscall 的用户态调用者 (pc/lr) */
     BW_STACK = 41,          /* v6.0 F1: 有界用户态 FP 栈回溯 */
     BW_CLONE_RET = 42,      /* v6.0 F2: clone 返回子 pid/tid */
@@ -136,7 +135,9 @@ enum {
     BW_GETSOCKNAME = 65,    /* getsockname(fd,addr,addrlen) */
     BW_GETPEERNAME = 66,    /* getpeername(fd,addr,addrlen) */
     BW_FULL_META = 67,      /* v7.0.8: 全量流元数据（fd,stream,path），新流/换文件时发一次 */
-    BW_PROCVMWRITE = 68     /* v7.10.0: process_vm_writev（注入写内存方向，纯参数） */
+    BW_PROCVMWRITE = 68,    /* v7.10.0: process_vm_writev（注入写内存方向，纯参数） */
+    BW_STACK_EXT = 69,      /* v7.11.0: 栈回溯续帧（最多再 10 帧） */
+    BW_CONTENT_RANGE = 70   /* v7.11.0: 无用户 buffer 的内容范围（sendfile/splice/copy_file_range/mmap），宿主抓取 */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -785,8 +786,8 @@ void bw_hook_fd_path(u32_t pid, int fd, char *out, int outlen) { fd_get(pid, fd,
 /* stage_of(): 按 hook 组给事件分级，ctl0 stage=N 可零解钩降级 */
 static bw_u16_t stage_of(u16_t type) {
     if (type >= 32 && type <= 34) return BW_STAGE_EXTRA;       /* SIGACTION/SIGALTSTACK/SCHEDAFF */
-    if (type == 37 || type == 38 || type == 39) return BW_STAGE_EXTRA; /* PRCTL/PERSON/KCMP */
-    if (type == BW_PROCVMWRITE) return BW_STAGE_EXTRA;
+    if (type == 37 || type == 38) return BW_STAGE_EXTRA;     /* PRCTL/PERSON */
+    if (type == BW_PROCVMWRITE || type == BW_STACK_EXT || type == BW_CONTENT_RANGE) return BW_STAGE_EXTRA;
     if (type >= 45 && type <= 54) return BW_STAGE_EXTRA;             /* v7.0.2 Phase 2 */
     if (type >= 55 && type <= 67) return BW_STAGE_EXTRA;             /* v7.0.3/7.0.4 内容流+数据面+FULL_META */
     if (type == 6 || type == 7 || type == 8 || type == 19 || type == 20 ||
@@ -827,12 +828,12 @@ int bw_hook_uid_wanted(u32_t uid, u16_t type) {
     switch (type) {
     case BW_OPENAT: case BW_READLINKAT: case BW_FACCESSAT: case BW_FSTATAT:
     case BW_SOCKET: case BW_CONNECT: case BW_SENDTO: case BW_GETDENTS:
-    case BW_STATX: case BW_READ: case BW_READS: case BW_CLOSE: case BW_OPENAT2:
+    case BW_STATX: case BW_READ: case BW_READS: case BW_CLOSE:
     case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT: case BW_CALLER:
     case BW_MPROTECT: case BW_MMAP: case BW_IOCTL: case BW_FCNTL:
     case BW_BIND: case BW_GETSOCKOPT: case BW_ACCEPT4: case BW_SIGPROCMASK:
     case BW_WAIT4: case BW_PROCVMREAD: case BW_READ_FULL:
-    case BW_PROCVMWRITE:
+    case BW_PROCVMWRITE: case BW_CONTENT_RANGE:
     case BW_SENDMSG: case BW_RECVFROM: case BW_RECVMSG:
     case BW_READV: case BW_PREADV: case BW_PREADV2:
     case BW_SENDFILE: case BW_SPLICE: case BW_COPY_FILE_RANGE:
@@ -1043,52 +1044,55 @@ static int stack_code_like(ulong_t c, ulong_t pc, ulong_t sp) {
 }
 static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t sp, u32_t pid) {
     if (!user_read_p) return;
+    ulong_t frames[17];
+    int n = 0;
+    ulong_t cur = fp;
+    /* v7.11.0: FP 主链最多 17 帧（7 在 STACK，余下走 STACK_EXT 续帧事件） */
+    while (n < 17 && cur >= 0x10000UL && cur < 0x800000000000UL) {
+        ulong_t pair[2];
+        if (user_read_p(pair, (const void *)cur, 16) != 0) break;
+        ulong_t next_fp = pair[0], ret_pc = pair[1];
+        ulong_t nret = stack_norm_addr(ret_pc);
+        if (nret && stack_code_like(nret, pc, sp)) frames[n++] = nret;
+        if (!next_fp || next_fp <= cur || next_fp >= 0x800000000000UL) break;
+        cur = next_fp;
+    }
+    int mode = 0;
+    /* SP-scan 不再只在 FP<2 触发：FP 链不足 7 帧就用栈扫描补齐（合并去重） */
+    if (n < 7 && sp >= 0x10000UL && sp < 0x800000000000UL) {
+        mode = 1;
+        ulong_t words[8];
+        for (int blk = 0; blk < 32 && n < 17; blk++) {
+            if (user_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
+            for (int w = 0; w < 8 && n < 17; w++) {
+                ulong_t c = stack_norm_addr(words[w]);
+                if (!c || !stack_code_like(c, pc, sp)) continue;
+                if (c == pc || c == lr) continue;
+                int dup = 0;
+                for (int j = 0; j < n; j++) if (frames[j] == c) { dup = 1; break; }
+                if (!dup) frames[n++] = c;
+            }
+        }
+    }
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = (int)tag;
     *(u32_t *)&d[4] = pid;
     *(ulong_t *)&d[8] = pc;
     *(ulong_t *)&d[16] = lr;
-    int n = 0;
-    ulong_t cur = fp;
-    while (n < 7 && cur >= 0x10000UL && cur < 0x800000000000UL) {
-        ulong_t pair[2];
-        if (user_read_p(pair, (const void *)cur, 16) != 0) break;
-        ulong_t next_fp = pair[0], ret_pc = pair[1];
-        ulong_t nret = stack_norm_addr(ret_pc);
-        if (nret && stack_code_like(nret, pc, sp)) {
-            *(ulong_t *)&d[24 + n * 8] = nret;
-            n++;
-        }
-        if (!next_fp || next_fp <= cur || next_fp >= 0x800000000000UL) break;
-        cur = next_fp;
-    }
-    int mode = 0;   /* 0 = FP chain */
-    if (n < 2 && sp >= 0x10000UL && sp < 0x800000000000UL) {
-        /* v7.0.7: FP 链缺失/只有 1 帧（-fomit-frame-pointer 常见）时 SP-scan 兜底：
-         * 扫 2KB 用户栈（32×64B nofault 块），补齐到最多 7 帧 */
-        mode = 1;
-        ulong_t words[64 / 8];
-        for (int blk = 0; blk < 32 && n < 7; blk++) {
-            if (user_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
-            for (int w = 0; w < 8 && n < 7; w++) {
-                ulong_t c = stack_norm_addr(words[w]);
-                if (!c || !stack_code_like(c, pc, sp)) continue;
-                if (c == pc || c == lr) continue;
-                int dup = 0;
-                for (int j = 0; j < n; j++) {
-                    ulong_t prev;
-                    for (int z = 0; z < 8; z++) ((char *)&prev)[z] = d[24 + j * 8 + z];
-                    if (prev == c) { dup = 1; break; }
-                }
-                if (!dup) { *(ulong_t *)&d[24 + n * 8] = c; n++; }
-            }
-        }
-    }
-    d[80] = (char)n;    /* frame count (<=7) */
-    d[81] = (char)mode; /* 0=fp-chain, 1=sp-scan fallback */
-    dbg_stack_cap++;
+    int pn = n < 7 ? n : 7;
+    for (int i = 0; i < pn; i++) *(ulong_t *)&d[24 + i * 8] = frames[i];
+    d[80] = (char)pn;
+    d[81] = (char)mode;
     emit(BW_STACK, d, PAYLOAD);
+    if (n > 7) {
+        char e[PAYLOAD];
+        for (int i = 0; i < PAYLOAD; i++) e[i] = 0;
+        *(int *)&e[0] = (int)tag;
+        *(u32_t *)&e[4] = (u32_t)(n - 7);
+        for (int i = 0; i < 10 && 7 + i < n; i++) *(ulong_t *)&e[8 + i * 8] = frames[7 + i];
+        emit(BW_STACK_EXT, e, PAYLOAD);
+    }
 }
 
 static void caller_evt(int tag, const char *path, void *f, int nr) {
@@ -1694,19 +1698,6 @@ static void on_personality(hook_fargs1_t *a, void *ud) {
     emit(BW_PERSONALITY, d, 8);
 }
 
-/* kcmp(pid_t pid1, pid_t pid2, int type, unsigned long idx1, idx2) — 5 参
- * KCMP_VM(1)/KCMP_FILE(0) 查两进程是否共享 VM/fd — 反注入/反多开/反调试标志。 */
-static void on_kcmp(hook_fargs5_t *a, void *ud) {
-    (void)ud;
-    char d[PAYLOAD];
-    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
-    *(int *)&d[0] = (int)sysarg(a, 0);              /* pid1 */
-    *(int *)&d[4] = (int)sysarg(a, 1);              /* pid2 */
-    *(int *)&d[8] = (int)sysarg(a, 2);              /* type */
-    *(ulong_t *)&d[16] = sysarg(a, 3);              /* idx1 */
-    *(ulong_t *)&d[24] = sysarg(a, 4);              /* idx2 */
-    emit(BW_KCMP, d, 32);
-}
 #define CLONE_THREAD 0x10000
 static void on_clone(hook_fargs5_t *a, void *ud) {
     (void)ud;
@@ -1858,6 +1849,24 @@ static void on_mmap(hook_fargs6_t *a, void *ud) {
     ulong_t v[6] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2),
                      sysarg(a, 3), sysarg(a, 4), sysarg(a, 5) };
     emit_u64s(BW_MMAP, v, 6);
+    if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
+        int fd = (int)sysarg(a, 4);
+        a->local.data0 = (ulong_t)(u32_t)fd;
+        a->local.data1 = sysarg(a, 5);    /* file offset */
+        a->local.data2 = sysarg(a, 1);    /* length */
+        a->local.data3 = 4;
+    }
+}
+static void on_mmap_after(hook_fargs6_t *a, void *ud) {
+    (void)ud;
+    long r = (long)a->ret;
+    if (r <= 0 || (ulong_t)r >= 0x800000000000UL) return;   /* 失败返回 -errno */
+    if (!__atomic_load_n(&full_on, __ATOMIC_RELAXED)) return;
+    int fd = (int)(u32_t)a->local.data0;
+    if (fd < 0) return;
+    long long off = (long long)a->local.data1;
+    long long len = (long long)a->local.data2;
+    content_range_emit(getpid_p ? (u32_t)getpid_p() : 0, fd, 4, off, len);
 }
 static void on_ioctl(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -1962,22 +1971,90 @@ static void on_vec_after(hook_fargs4_t *a, void *ud) {
     full_capture_vec(getpid_p ? (u32_t)getpid_p() : 0, fd, (long)a->ret,
                      a->local.data0, (int)a->local.data2, pos);
 }
+/* v7.11.0: 无用户 buffer 的内容范围（sendfile/splice/copy_file_range/mmap）：
+ * 钩子上下文不能睡眠（不能 kernel_read），只发路径/offset/len 元数据，
+ * 由宿主（可睡眠）用 dd 抓取内容后注入 READ_FULL 流。 */
+static int fd_file_pos(int fd, long long *pos) {
+    if (!fget_p || !fput_p || fd < 0) return 0;
+    void *f = fget_p((unsigned int)fd);
+    if (!f) return 0;
+    /* 4.19 arm64 struct file.f_pos 偏移 0x80（BTF 核对：kebab-419-detached.btf） */
+    *pos = *(volatile long long *)((char *)f + 0x80);
+    fput_p(f);
+    return 1;
+}
+static void content_range_emit(u32_t pid, int fd, int op, long long off, long long len) {
+    if (!__atomic_load_n(&full_on, __ATOMIC_RELAXED) || len <= 0) return;
+    char path[FD_PATH_LEN];
+    path[0] = 0;
+    fd_get(pid, fd, path, sizeof(path));
+    if (!path[0] && fdpath_on && fd_path_lookup(fd, path, (int)sizeof(path)))
+        fd_cache_path(pid, fd, path);
+    if (!full_match(pid, path)) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = fd;
+    *(int *)&d[4] = op;
+    *(ulong_t *)&d[8] = (ulong_t)off;
+    *(ulong_t *)&d[16] = (ulong_t)len;
+    for (int i = 0; i < 63 && path[i]; i++) d[24 + i] = path[i];
+    emit(BW_CONTENT_RANGE, d, PAYLOAD);
+}
 static void on_sendfile(hook_fargs4_t *a, void *ud) {
     (void)ud;
     ulong_t v[4] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), sysarg(a, 3) };
     emit_u64s(BW_SENDFILE, v, 4);
+    if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
+        int in_fd = (int)sysarg(a, 1);
+        ulong_t optr = sysarg(a, 2);
+        long long start = -1;
+        if (optr) { ulong_t sv = 0; if (user_read_p(&sv, (const void *)optr, 8) == 0) start = (long long)sv; }
+        if (start < 0) fd_file_pos(in_fd, &start);
+        a->local.data0 = (ulong_t)(u32_t)in_fd;
+        a->local.data1 = (ulong_t)start;
+        a->local.data2 = 1;
+    }
+}
+static void on_range_after(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    long n = (long)a->ret;
+    if (n <= 0 || !__atomic_load_n(&full_on, __ATOMIC_RELAXED)) return;
+    int fd = (int)(u32_t)a->local.data0;
+    long long start = (long long)a->local.data1;
+    int op = (int)a->local.data2;
+    content_range_emit(getpid_p ? (u32_t)getpid_p() : 0, fd, op, start, n);
 }
 static void on_splice(hook_fargs6_t *a, void *ud) {
     (void)ud;
     ulong_t v[6] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2),
                      sysarg(a, 3), sysarg(a, 4), sysarg(a, 5) };
     emit_u64s(BW_SPLICE, v, 6);
+    if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
+        int in_fd = (int)sysarg(a, 0);
+        ulong_t optr = sysarg(a, 1);
+        long long start = -1;
+        if (optr) { ulong_t sv = 0; if (user_read_p(&sv, (const void *)optr, 8) == 0) start = (long long)sv; }
+        if (start < 0) fd_file_pos(in_fd, &start);
+        a->local.data0 = (ulong_t)(u32_t)in_fd;
+        a->local.data1 = (ulong_t)start;
+        a->local.data2 = 2;
+    }
 }
 static void on_copy_file_range(hook_fargs6_t *a, void *ud) {
     (void)ud;
     ulong_t v[6] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2),
                      sysarg(a, 3), sysarg(a, 4), sysarg(a, 5) };
     emit_u64s(BW_COPY_FILE_RANGE, v, 6);
+    if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
+        int in_fd = (int)sysarg(a, 0);
+        ulong_t optr = sysarg(a, 1);
+        long long start = -1;
+        if (optr) { ulong_t sv = 0; if (user_read_p(&sv, (const void *)optr, 8) == 0) start = (long long)sv; }
+        if (start < 0) fd_file_pos(in_fd, &start);
+        a->local.data0 = (ulong_t)(u32_t)in_fd;
+        a->local.data1 = (ulong_t)start;
+        a->local.data2 = 3;
+    }
 }
 static void on_getsockname(hook_fargs3_t *a, void *ud) {
     (void)ud;
@@ -2140,10 +2217,8 @@ static struct hook_ent ents[] = {
     {"sys_personality", 1, on_personality, 0, 0, 0, 0, 0, 92, 1},
     {"sys_mincore", 3, on_mincore, 0, 0, 0, 232, 0, 232},
     {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424, 0, 424},
-    {"sys_openat2", 6, on_openat, 0, 0, 0, 437, 1, 437},
-    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272, 0, 272, 1},
     {"sys_mprotect", 3, on_mprotect, 0, 0, 0, 226, 0, 226, 1},
-    {"sys_mmap", 6, on_mmap, 0, 0, 0, 222, 0, 222, 1},
+    {"sys_mmap", 6, on_mmap, on_mmap_after, 0, 0, 0, 0, 222, 1},
     {"sys_ioctl", 3, on_ioctl, 0, 0, 0, 29, 0, 29, 1},
     {"sys_fcntl", 3, on_fcntl, 0, 0, 0, 25, 0, 25, 1},
     {"sys_bind", 3, on_bind, 0, 0, 0, 200, 0, 200, 1},
@@ -2159,9 +2234,9 @@ static struct hook_ent ents[] = {
     {"sys_readv", 3, on_readv, on_vec_after, 0, 0, 0, 0, 65, 1},
     {"sys_preadv", 5, on_preadv, on_vec_after, 0, 0, 0, 0, 69, 1},
     {"sys_preadv2", 6, on_preadv2, on_vec_after, 0, 0, 0, 0, 286, 1},
-    {"sys_sendfile", 4, on_sendfile, 0, 0, 0, 71, 0, 71, 1},
-    {"sys_splice", 6, on_splice, 0, 0, 0, 76, 0, 76, 1},
-    {"sys_copy_file_range", 6, on_copy_file_range, 0, 0, 0, 285, 0, 285, 1},
+    {"sys_sendfile", 4, on_sendfile, on_range_after, 0, 0, 0, 0, 71, 1},
+    {"sys_splice", 6, on_splice, on_range_after, 0, 0, 0, 0, 76, 1},
+    {"sys_copy_file_range", 6, on_copy_file_range, on_range_after, 0, 0, 0, 0, 285, 1},
     {"sys_getsockname", 3, on_getsockname, 0, 0, 0, 204, 0, 204, 1},
     {"sys_getpeername", 3, on_getpeername, 0, 0, 0, 205, 0, 205, 1},
     /* v7.0.7 P2: 32 位 compat 专用包装（optional，缺失则跳过） */
@@ -2350,7 +2425,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.10.0-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.11.0-selftest", 0);
         } else {
             goto do_status;
         }
@@ -2445,7 +2520,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.10.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.11.0 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -2480,7 +2555,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d compat_hooks=%d",
             found, miss, installed, compat_arm64, compat_hooked);
-    emit(BW_LIFECYCLE, "v7.10.0-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v7.11.0-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -2500,5 +2575,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.10.0 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.11.0 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }

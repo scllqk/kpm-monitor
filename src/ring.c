@@ -335,12 +335,13 @@ static void bw_copy_evt(struct bw_evt *dst, const struct bw_evt *src) {
 static int bw_event_class(bw_u16_t type) {
     if (type >= 9 && type <= 14) return 0;      /* signal */
     if (type == 12 || type == 18) return 1;     /* exit */
-    if (type == 40 || type == 41) return 2;     /* caller / stack */
+    if (type == 40 || type == 41 || type == 69) return 2;     /* caller / stack (+ext) */
     if (type == 30) return 3;                   /* PATH_RET */
     if (type == 1 || type == 2 || type == 3 || type == 4 || type == 22) return 4;
     if (type == 5 || type == 6 || type == 8 || type == 19 || type == 20 ||
         type == 32 || type == 33 || type == 37 || type == 38 || type == 39 ||
         type == 43 || type == 44) return 4;
+    if (type == 70) return 4;                   /* content range meta */
     if (type >= 25 && type <= 29) return 5;     /* samples */
     return 6;                                   /* low-value noise */
 }
@@ -430,6 +431,12 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     bw_ulong_t used = __atomic_load_n(&h->head, __ATOMIC_RELAXED) -
                       __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
     if (used >= g_per_cpu) { bw_account_drop(type, 0); goto out; }
+    /* v7.11.0: 高水位优先准入 —— 环用量 >=75% 时只放 CORE/PROC（class<=4），
+     * 采样/低价值噪声（class 5/6）提前丢弃，给信号/退出/路径事件留空间 */
+    if (used >= (g_per_cpu >> 2) * 3 && !bw_is_priority(type)) {
+        bw_account_drop(type, 1);
+        goto out;
+    }
     if (type == 40) {
         if (__atomic_add_fetch(&cap_caller, 1, __ATOMIC_RELAXED) > BW_CALLER_CAP) goto out;
     } else if (type == 41) {
