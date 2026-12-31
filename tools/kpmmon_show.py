@@ -35,7 +35,7 @@
   --fingerprint-out PATH - 导出检测面指纹 JSON（needle 路径、命中/未命中计数、pc 簇）
   --meta-in FILE - 读取 dump --meta 生成的 meta.json（自动补 cntfrq/maps/t0）
 """
-import sys, struct, json, re, os, posixpath, datetime, socket
+import sys, struct, json, re, os, posixpath, datetime, socket, hashlib
 
 # Optional host-side typed decoding from detached BTF (scllqk/Mystic-Kernel-BTF).
 _BTF = None
@@ -1048,6 +1048,29 @@ def format_profile(events, btf=None, btf_label=""):
     out.append("-- top paths --")
     for k, v in paths.most_common(20):
         out.append(f"  {v:5d} {k}")
+    rf = [e for e in events if e.typ == 55]
+    if rf:
+        agg = {}
+        for e in rf:
+            try:
+                fd_, ln_ = struct.unpack_from("<ii", e.raw)
+                _off = struct.unpack_from("<Q", e.raw, 8)[0]
+                flags = struct.unpack_from("<I", e.raw, 20)[0]
+            except struct.error:
+                continue
+            sid = flags & 0x7FFFFFFF
+            k = (e.uid, e.pid, fd_, sid)
+            a = agg.setdefault(k, [0, 0, False, e.comm])
+            if flags & 0x80000000:
+                a[2] = True
+            else:
+                a[0] += 1
+                a[1] += ln_
+        out.append("-- full content streams (READ_FULL) --")
+        for (uid, pid, fd, sid), (n_, b_, cap_, comm_) in sorted(
+                agg.items(), key=lambda kv: -kv[1][1])[:20]:
+            out.append(f"  uid={uid} pid={pid} comm={comm_!r} fd={fd} stream={sid} "
+                       f"chunks={n_} bytes={b_}" + (" [CAP]" if cap_ else ""))
     sig_types = {8, 32, 33, 37, 38, 39, 43, 44} | SIGTYPES
     anti_paths = ("/proc/self/status", "/proc/self/maps", "/proc/self/task",
                   "/proc/self/mountinfo", "/proc/self/pagemap", "/proc/net/tcp")
@@ -1220,22 +1243,45 @@ def main():
         return
 
     if mode == "read":
-        # 按 (pid,fd) 把采样块按偏移/seq 顺序拼成字节流，再按可打印串切分。
-        # type 55 (READ_FULL) 用 off 排序并可用 KPMMON_READ_OUT 导出原始字节。
+        # 按 (pid,fd,stream) 把采样块按偏移/seq 顺序拼成字节流，再按可打印串切分。
+        # type 55 (READ_FULL) 用 off 排序并可用 KPMMON_READ_OUT 导出原始字节；
+        # 路径来自 READ(type23)/CLOSE(type17) 事件，bit31 标记流被 fullcap 截断。
+        fdpath = {}
+        for e in events:
+            if e.typ == 23 and len(e.raw) >= 9:
+                fd_ = struct.unpack_from("<i", e.raw)[0]
+                p_ = e.raw[8:].rstrip(b"\0").decode(errors="replace")
+                if p_: fdpath[(e.pid, fd_)] = p_
+            elif e.typ == 17 and len(e.raw) >= 5:
+                fd_ = struct.unpack_from("<i", e.raw)[0]
+                p_ = e.raw[4:].rstrip(b"\0").decode(errors="replace")
+                if p_: fdpath[(e.pid, fd_)] = p_
         groups = defaultdict(list)
-        for ts, uid, pid, seq, typ, n, comm, val in (e[:8] for e in events):
-            if typ not in (25, 26, 55): continue
+        caps = {}
+        for e in events:
+            typ = e.typ
+            if typ == 55:
+                try:
+                    fd_, ln_ = struct.unpack_from("<ii", e.raw)
+                    off_ = struct.unpack_from("<Q", e.raw, 8)[0]
+                    _chunk, flags = struct.unpack_from("<II", e.raw, 16)
+                    sid_ = flags & 0x7FFFFFFF
+                    key = (e.pid, fd_, sid_)
+                    if flags & 0x80000000:
+                        caps[key] = off_
+                        continue
+                    data = e.raw[24:24 + ln_] if 0 < ln_ <= 64 else b""
+                    groups[key].append((off_, e.seq, data))
+                except struct.error:
+                    continue
+                continue
+            if typ not in (25, 26):
+                continue
+            val = e.val
             try:
-                fd = int(val.split("fd=")[1].split()[0])
+                fd_ = int(val.split("fd=")[1].split()[0])
                 hx = val.split("hex=")[1].split()[0]
-                off = seq
-                sid = 0
-                if typ == 55 and "off=" in val:
-                    off = int(val.split("off=")[1].split()[0])
-                    if "flags=" in val:
-                        sid = int(val.split("flags=")[1].split()[0])
-                key = (pid, fd, sid) if typ == 55 else (pid, fd)
-                groups[key].append((off, seq, bytes.fromhex(hx)))
+                groups[(e.pid, fd_)].append((e.seq, e.seq, bytes.fromhex(hx)))
             except (IndexError, ValueError):
                 continue
         outdir = os.environ.get("KPMMON_READ_OUT")
@@ -1244,8 +1290,15 @@ def main():
         for key, chunks in sorted(groups.items()):
             pid, fd = key[0], key[1]
             sid = key[2] if len(key) > 2 else 0
-            chunks.sort()
+            chunks.sort(key=lambda c: (c[0], c[1]))
+            gaps = []
+            prev_end = None
+            for off, _sq, data in chunks:
+                if prev_end is not None and off != prev_end:
+                    gaps.append((prev_end, off))
+                prev_end = off + len(data)
             blob = b"".join(c for _, _, c in chunks)
+            digest = hashlib.sha256(blob).hexdigest()
             runs, cur = [], bytearray()
             for ch in blob:
                 if 32 <= ch < 127:
@@ -1254,12 +1307,18 @@ def main():
                     if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
                     cur = bytearray()
             if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
-            print(f"=== pid={pid} fd={fd} stream={sid} chunks={len(chunks)} bytes={len(blob)} ===")
+            path = fdpath.get((pid, fd), "?")
+            print(f"=== pid={pid} fd={fd} stream={sid} path={path} chunks={len(chunks)} "
+                  f"bytes={len(blob)} sha256={digest[:16]} ===")
+            for a, b in gaps:
+                print(f"  [GAP off {a}..{b}]")
+            if key in caps:
+                print(f"  [TRUNCATED] fullcap reached at off={caps[key]}")
             if outdir:
-                path = os.path.join(outdir, f"{pid}_{fd}_{sid}.bin")
-                with open(path, "wb") as f:
+                opath = os.path.join(outdir, f"{pid}_{fd}_{sid}.bin")
+                with open(opath, "wb") as f:
                     f.write(blob)
-                print(f"  raw -> {path}")
+                print(f"  raw -> {opath}")
             for s in runs:
                 print("  " + s)
         if not groups:

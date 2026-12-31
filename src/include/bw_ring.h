@@ -1,4 +1,4 @@
-/* kpm-monitor v7.0.5 — large per-CPU lock-free ring (user-space drain) (128B wire format unchanged)
+/* kpm-monitor v7.0.6 — large per-CPU lock-free ring (user-space drain) (128B wire format unchanged)
  *
  * References: Linux ftrace lockless ring buffer design (producer/consumer mode),
  * BPF_MAP_TYPE_RINGBUF reserve/submit, KernelTrace kernel/src/ring.c + kapi.c,

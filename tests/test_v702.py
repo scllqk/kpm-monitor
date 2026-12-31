@@ -87,6 +87,13 @@ class TestReadFull(unittest.TestCase):
         blob = b"TracerPid:\t0\nName:\tcat\n" + b"X" * 40
         evs = b"".join(self._ev(i + 1, i * 64, i, blob[i * 64:(i + 1) * 64])
                        for i in range((len(blob) + 63) // 64))
+        # type 23 READ 提供 fd=7 -> 路径映射
+        rd = struct.pack("<ii", 7, len(blob)) + b"/proc/self/status"
+        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, 99, 23, 1, b"cat",
+                           rd.ljust(88, b"\0"))
+        # cap 标记块（len=0, flags bit31）用于截断提示
+        capd = struct.pack("<iiQII", 7, 0, 128, 0, 0x80000000).ljust(88, b"\0")
+        evs += struct.pack("<QIIIHH16s88s", 0, 10167, 300, 100, 55, 1, b"cat", capd)
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
             f.write(evs)
             path = f.name
@@ -101,6 +108,9 @@ class TestReadFull(unittest.TestCase):
                                       capture_output=True, text=True, check=True,
                                       env=env).stdout
                 self.assertIn("TracerPid", out2)
+                self.assertIn("path=/proc/self/status", out2)
+                self.assertIn("sha256=", out2)
+                self.assertIn("[TRUNCATED] fullcap reached at off=128", out2)
                 raw = open(os.path.join(td, "300_7_0.bin"), "rb").read()
                 self.assertEqual(raw[:len(blob)], blob)
         finally:

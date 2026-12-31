@@ -474,12 +474,36 @@ static void fd_table_clear(void) {
     }
 }
 
+/* v7.0.6: fd_path_lookup 反查到的路径写回 fd 表，后续 read 直接命中，不再每次 d_path */
+static void fd_cache_path(u32_t pid, int fd, const char *path) {
+    unsigned int h = fd_hash(pid, fd);
+    fd_lock_a(h);
+    struct fd_path *slot = 0;
+    for (int i = 0; i < 8; i++) {
+        struct fd_path *e = &fd_table[(h + i) & (FD_TABLE_N - 1)];
+        if (e->pid == pid && e->fd == fd) { slot = e; break; }
+        if (!slot && e->pid == 0) slot = e;
+    }
+    if (slot) {
+        if (slot->pid == 0) {
+            slot->pid = pid; slot->fd = fd; slot->reads = 0; slot->nsamp = 0;
+            slot->acc_n = 0; slot->done = 0; slot->last_len = -1;
+        }
+        int k = 0;
+        while (k < FD_PATH_LEN - 1 && path[k]) { slot->path[k] = path[k]; k++; }
+        slot->path[k] = 0;
+        __atomic_store_n(&slot->wanted, (u32_t)proc_sample_wanted(path), __ATOMIC_RELEASE);
+        __atomic_store_n(&slot->interesting, (u32_t)path_interesting(path), __ATOMIC_RELEASE);
+    }
+    fd_lock_r(h);
+}
+
 /* ---------- v4.8.2 独立短读采样表 ---------- */
 #define RS_TABLE_N 512
 struct rs_acc { u32_t pid; int fd; u32_t reads, nsamp, acc_n; char acc[64]; };
 static struct rs_acc rs_table[RS_TABLE_N];
 /* v7.0.4 Phase 3b 全量内容流状态表（按 pid+fd，记录累计偏移与已采字节数） */
-struct full_acc { u32_t pid; int fd; u32_t gen; u32_t pad; ulong_t off; ulong_t bytes; char path[48]; };
+struct full_acc { u32_t pid; int fd; u32_t gen; u32_t ph; ulong_t off; ulong_t bytes; u32_t capped; u32_t pad2; };
 static struct full_acc full_table[BW_FULL_TABLE_N];
 static ulong_t dbg_readfull = 0, dbg_readfull_cap = 0;
 static unsigned int rs_hash(u32_t pid, int fd) {
@@ -541,7 +565,7 @@ static void full_table_clear(void) {
         rs_lock_a(h);
         full_table[i].pid = 0; full_table[i].fd = 0;
         full_table[i].off = 0; full_table[i].bytes = 0;
-        full_table[i].gen = 0; full_table[i].path[0] = 0;
+        full_table[i].gen = 0; full_table[i].ph = 0; full_table[i].capped = 0;
         rs_lock_r(h);
     }
 }
@@ -551,7 +575,12 @@ static unsigned int full_active_fds(void) {
         if (__atomic_load_n(&full_table[i].pid, __ATOMIC_RELAXED)) c++;
     return c;
 }
-static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, long n) {
+static u32_t full_path_hash(const char *p) {
+    u32_t h = 2166136261u;
+    while (p && *p) { h ^= (u8_t)*p++; h *= 16777619u; }
+    return h & 0x7fffffffu;
+}
+static void full_capture(u32_t pid, int fd, u32_t ph, const char *ubuf, long n) {
     if (!full_on || !user_read_p || !ubuf || n <= 0) return;
     if (__atomic_load_n(&dbg_readfull, __ATOMIC_RELAXED) >= BW_FULL_GLOBAL_CAP) {
         __atomic_add_fetch(&dbg_readfull_cap, 1, __ATOMIC_RELAXED);
@@ -568,27 +597,33 @@ static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, 
     if (!slot) { rs_lock_r(h); return; }
     if (slot->pid == 0) {
         slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0;
-        slot->path[0] = 0; slot->gen = 1;
-    }
-    /* fd 复用（close 后重新 open 指向别的文件）：路径变了就从头计 */
-    {
-        int same = 1;
-        const char *np = path ? path : "";
-        for (int i = 0; i < 47; i++) {
-            if (slot->path[i] != np[i]) { same = 0; break; }
-            if (!np[i]) break;
-        }
-        if (!same) {
-            slot->off = 0; slot->bytes = 0;
-            slot->gen++;
-            if (slot->gen == 0) slot->gen = 1;
-            for (int i = 0; i < 47; i++) { slot->path[i] = np[i]; if (!np[i]) break; }
-            slot->path[47] = 0;
-        }
+        slot->ph = ph; slot->gen = 1; slot->capped = 0;
+    } else if (slot->ph != ph) {
+        /* fd 复用（close 后重新 open 指向别的文件）：路径哈希变了就从头计 */
+        slot->off = 0; slot->bytes = 0; slot->ph = ph; slot->capped = 0;
+        slot->gen++;
+        if (slot->gen == 0) slot->gen = 1;
     }
     u32_t fcap = __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED);
     if (fcap < 1024u) fcap = 1024u;
-    if (slot->bytes >= fcap) { rs_lock_r(h); return; }
+    if (slot->bytes >= fcap) {
+        int mark = !slot->capped;
+        u32_t msid = slot->gen;
+        ulong_t moff = slot->off;
+        slot->capped = 1;
+        rs_lock_r(h);
+        if (mark) {
+            char ev[PAYLOAD];
+            for (int i = 0; i < PAYLOAD; i++) ev[i] = 0;
+            *(int *)&ev[0] = fd;
+            *(int *)&ev[4] = 0;
+            *(ulong_t *)&ev[8] = moff;
+            *(u32_t *)&ev[16] = 0;
+            *(u32_t *)&ev[20] = msid | 0x80000000u;  /* bit31: 流被 fullcap 截断 */
+            emit(BW_READ_FULL, ev, PAYLOAD);
+        }
+        return;
+    }
     long take = n;
     if (take > (long)BW_FULL_PER_READ) take = (long)BW_FULL_PER_READ;
     if ((ulong_t)take > (ulong_t)fcap - slot->bytes)
@@ -1088,7 +1123,12 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             fd_note_read(pid, fd, &reads, &nsamp, rdlen, &done, &last_len,
                          path, sizeof(path));
             /* v7.0.4 Phase 3a: 表里没有的 fd（模块加载前打开/私有 fd）用 fget+d_path 反查 */
-            if (path[0] == 0 && fdpath_on) fd_path_lookup(fd, path, (int)sizeof(path));
+            int looked = 0;
+            if (path[0] == 0 && fdpath_on) {
+                fd_path_lookup(fd, path, (int)sizeof(path));
+                looked = path[0] != 0;
+            }
+            if (looked) fd_cache_path(pid, fd, path);   /* v7.0.6: d_path 结果缓存回 fd 表 */
             /* v5.5 修复：未登记路径 fd 的重复短读单独节流。
              * fd_note_read 找不到条目 → reads=0/last_len=-1，原条件
              * last_len(-1) != rdlen 恒真，每次 read 都发事件→洪水熔断。
@@ -1158,10 +1198,14 @@ static void on_read(hook_fargs3_t *a, void *ud) {
             }
             /* v5.0 PROC_READ: 白名单 /proc 文件（status/net/tcp/task 等）在 after 采样
              * 读到的真实内容。maps 已有滞后采样，走上面 type25，这里排除。 */
-            if (full_match(pid, path) ||
+            int fm = full_match(pid, path);
+            if (fm ||
                 (!__atomic_load_n(&full_on, __ATOMIC_RELAXED) && !maps_match && proc_sample_wanted(path))) {
                 a->local.data0 = (ulong_t)sysarg(a, 1);  /* buf 指针 */
-                a->local.data1 = (ulong_t)fd;            /* fd */
+                /* v7.0.6: data1 低32=fd，bits32..62=完整路径哈希（区分超长路径），bit63=full 过滤命中 */
+                u32_t ph = full_path_hash(path);
+                a->local.data1 = (ulong_t)(u32_t)fd | ((ulong_t)ph << 32) |
+                                 (fm ? ((ulong_t)1 << 63) : 0);
                 /* path 拷进 local.data2..7 (48B) 给 after 带出 */
                 char *pp = (char *)&a->local.data2;
                 for (int i = 0; i < 48; i++) pp[i] = 0;
@@ -1199,16 +1243,15 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
     long n = (long)a->ret;
     if (n <= 0 || !user_read_p) return;
     u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
-    int fd = (int)a->local.data1;
+    int fd = (int)(u32_t)a->local.data1;
+    u32_t ph = (u32_t)((a->local.data1 >> 32) & 0x7fffffffu);
+    int fm = (int)(a->local.data1 >> 63);
     const char *pp = (const char *)&a->local.data2;  /* path 前 7 字符 */
-    /* v7.0.4: full=1 为独占内容模式（支持 fullpath=/fullpid=/fullcap= 过滤），
+    /* v7.0.4/7.0.6: full=1 为独占内容模式（fullpath=/fullpid=/fullcap= 过滤），
      * 不再发旧的 PROC_READ/采样事件，避免同一份内容重复入库。 */
     if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
-        char fp[48];
-        for (int i = 0; i < 48; i++) fp[i] = pp[i];
-        fp[47] = 0;
-        if (full_match(pid, fp))
-            full_capture(pid, fd, fp, (const char *)a->local.data0, n);
+        if (fm)
+            full_capture(pid, fd, ph, (const char *)a->local.data0, n);
         return;
     }
 
@@ -1957,7 +2000,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.0.5-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.0.6-selftest", 0);
         } else {
             goto do_status;
         }
@@ -2036,7 +2079,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.0.5 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.0.6 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -2067,7 +2110,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v7.0.5-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v7.0.6-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -2087,5 +2130,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.0.5 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.0.6 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }
