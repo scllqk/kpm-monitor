@@ -449,7 +449,7 @@ static void fd_table_clear(void) {
 struct rs_acc { u32_t pid; int fd; u32_t reads, nsamp, acc_n; char acc[64]; };
 static struct rs_acc rs_table[RS_TABLE_N];
 /* v7.0.3 Phase 3b 全量内容流状态表（按 pid+fd，记录累计偏移与已采字节数） */
-struct full_acc { u32_t pid; int fd; u32_t gen; u32_t pad; ulong_t off; ulong_t bytes; };
+struct full_acc { u32_t pid; int fd; u32_t gen; u32_t pad; ulong_t off; ulong_t bytes; char path[48]; };
 static struct full_acc full_table[BW_FULL_TABLE_N];
 static ulong_t dbg_readfull = 0, dbg_readfull_cap = 0;
 static unsigned int rs_hash(u32_t pid, int fd) {
@@ -505,7 +505,7 @@ static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
 static inline void emit(u16_t type, const char *data, int len);
 /* v7.0.3 Phase 3b: 全量内容流（只在 after hook 调，buf 已是读到的真实内容）。
  * 不睡眠、只 nofault 读用户 buffer，每块 64B 发 BW_READ_FULL，按 fd 累计偏移。 */
-static void full_capture(u32_t pid, int fd, const char *ubuf, long n) {
+static void full_capture(u32_t pid, int fd, const char *path, const char *ubuf, long n) {
     if (!full_on || !user_read_p || !ubuf || n <= 0) return;
     if (__atomic_load_n(&dbg_readfull, __ATOMIC_RELAXED) >= BW_FULL_GLOBAL_CAP) {
         __atomic_add_fetch(&dbg_readfull_cap, 1, __ATOMIC_RELAXED);
@@ -520,7 +520,23 @@ static void full_capture(u32_t pid, int fd, const char *ubuf, long n) {
         if (!slot && e->pid == 0) slot = e;
     }
     if (!slot) { rs_lock_r(h); return; }
-    if (slot->pid == 0) { slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0; }
+    if (slot->pid == 0) {
+        slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0; slot->path[0] = 0;
+    }
+    /* fd 复用（close 后重新 open 指向别的文件）：路径变了就从头计 */
+    {
+        int same = 1;
+        const char *np = path ? path : "";
+        for (int i = 0; i < 47; i++) {
+            if (slot->path[i] != np[i]) { same = 0; break; }
+            if (!np[i]) break;
+        }
+        if (!same) {
+            slot->off = 0; slot->bytes = 0;
+            for (int i = 0; i < 47; i++) { slot->path[i] = np[i]; if (!np[i]) break; }
+            slot->path[47] = 0;
+        }
+    }
     if (slot->bytes >= BW_FULL_CAP_BYTES) { rs_lock_r(h); return; }
     long take = n;
     if (take > (long)BW_FULL_PER_READ) take = (long)BW_FULL_PER_READ;
@@ -1112,7 +1128,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
         for (int i = 0; i < 48; i++) fp[i] = pp[i];
         fp[47] = 0;
         if (proc_sample_wanted(fp) || path_interesting(fp))
-            full_capture(pid, fd, (const char *)a->local.data0, n);
+            full_capture(pid, fd, fp, (const char *)a->local.data0, n);
     }
 
     /* v5.0 #1 修复：大块 read（如 read(fd,buf,4096) 读整个 status/net/tcp）
