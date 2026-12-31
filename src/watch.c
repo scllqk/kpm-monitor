@@ -167,6 +167,8 @@ static int bbw_strlen(const char *s) {
     return n;
 }
 
+static volatile int full_on;   /* v7.0.3 Phase 3b 全量内容流开关（定义见 full_table 处） */
+
 /* ---------- 内核符号与 ABI ---------- */
 static long (*getuid_p)(void) = 0;
 static long (*getpid_p)(void) = 0;
@@ -277,7 +279,7 @@ static long bbw_copy_path(char *dst, const void *src, long n) {
 static ulong_t dbg_fd_evict = 0;   /* F3: fd 表满淘汰计数（status 输出） */
 #define FD_TABLE_N 4096   /* v6.0 F3: 从 1024 扩容，配合 32 条分桶锁 */
 #define FD_PATH_LEN 64
-struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n;
+struct fd_path { u32_t pid; int fd; ulong_t reads; u32_t nsamp, acc_n; u32_t interesting;
                  u32_t done, wanted; int last_len;   /* v4.9.x 降载：熔断 + 关心标记 + 长度缓存 */
                  char path[FD_PATH_LEN]; char acc[64]; };
 static struct fd_path fd_table[FD_TABLE_N];
@@ -306,13 +308,20 @@ static inline int fd_skip_read(u32_t pid, int fd) {
         if ((u32_t)__atomic_load_n(&e->pid, __ATOMIC_RELAXED) != pid) continue;
         if ((int)__atomic_load_n(&e->fd, __ATOMIC_RELAXED) != fd) continue;
         /* 已登记且不关心 / 已采满 -> 跳过；未登记(fd_put尚未跑) -> 不跳过，走慢路径 */
-        if (!__atomic_load_n(&e->wanted, __ATOMIC_ACQUIRE)) return 1;
+        if (!__atomic_load_n(&e->wanted, __ATOMIC_ACQUIRE)) {
+            /* v7.0.3: full=1 时，路径 interesting 的 fd 也走慢路径做全量内容流 */
+            if (__atomic_load_n(&full_on, __ATOMIC_RELAXED) &&
+                __atomic_load_n(&e->interesting, __ATOMIC_RELAXED))
+                return 0;
+            return 1;
+        }
         return __atomic_load_n(&e->done, __ATOMIC_ACQUIRE);
     }
     return 0;   /* 未登记：交给慢路径 fd_note_read（它拿锁填路径） */
 }
 
 static int proc_sample_wanted(const char *p);   /* v4.9.3 前向声明 */
+static int path_interesting(const char *p);     /* v7.0.3 前向声明 */
 static void fd_put(u32_t pid, int fd, const char *path) {
     if (!path || fd < 0) return;
     unsigned int h = fd_hash(pid, fd);
@@ -334,6 +343,7 @@ static void fd_put(u32_t pid, int fd, const char *path) {
         /* 窄表 proc_sample_wanted：不用 path_interesting 宽表，避免无关 fd
          * 翻成 wanted=1 走采样慢路径制造锁洪水。 */
         __atomic_store_n(&e->wanted, (u32_t)proc_sample_wanted(path), __ATOMIC_RELEASE);
+        __atomic_store_n(&e->interesting, (u32_t)path_interesting(path), __ATOMIC_RELEASE);
         int k = 0;
         while (k < FD_PATH_LEN - 1 && path[k]) { e->path[k] = path[k]; k++; }
         e->path[k] = 0;
@@ -441,7 +451,6 @@ static struct rs_acc rs_table[RS_TABLE_N];
 /* v7.0.3 Phase 3b 全量内容流状态表（按 pid+fd，记录累计偏移与已采字节数） */
 struct full_acc { u32_t pid; int fd; u32_t gen; u32_t pad; ulong_t off; ulong_t bytes; };
 static struct full_acc full_table[BW_FULL_TABLE_N];
-static volatile int full_on = 0;
 static ulong_t dbg_readfull = 0, dbg_readfull_cap = 0;
 static unsigned int rs_hash(u32_t pid, int fd) {
     return (pid * 2654435761u + (u32_t)fd) & (RS_TABLE_N - 1);
