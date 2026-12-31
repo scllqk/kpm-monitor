@@ -1019,6 +1019,15 @@ static void caller_evt(int tag, const char *path, void *f, int nr) {
     ulong_t pc = *(ulong_t *)((char *)regs + 0x100);
     ulong_t lr = *(ulong_t *)((char *)regs + 0xF0);
     ulong_t fp = *(ulong_t *)((char *)regs + 0xE8);
+    ulong_t sp = *(ulong_t *)((char *)regs + 0xF8);
+    /* v7.0.7: 32 位 compat 任务 pt_regs 里 x29/x30/sp 字段为空，AArch32 的
+     * r11(fp)/r13(sp)/r14(lr) 存在 regs[11/13/14] */
+    if ((sp == 0 || sp >= 0x100000000UL) && pc && pc < 0x100000000UL) {
+        ulong_t *rr = (ulong_t *)regs;
+        fp = rr[11];
+        sp = rr[13];
+        lr = rr[14];
+    }
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     *(int *)&d[0] = tag;
@@ -1028,7 +1037,7 @@ static void caller_evt(int tag, const char *path, void *f, int nr) {
     for (int i = 0; path && path[i] && k < PAYLOAD - 1; i++) d[k++] = path[i];
     dbg_caller_cap++;
     emit(BW_CALLER, d, PAYLOAD);
-    fp_stack_emit(tag, pc, lr, fp, *(ulong_t *)((char *)regs + 0xF8), getpid_p ? (u32_t)getpid_p() : 0);
+    fp_stack_emit(tag, pc, lr, fp, sp, getpid_p ? (u32_t)getpid_p() : 0);
 }
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;

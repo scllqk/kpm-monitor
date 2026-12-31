@@ -427,7 +427,8 @@ def main():
                              (["stage", "0x7"], "ctl0 kpm-monitor stage=0x7"),
                              (["selftest"], "ctl0 kpm-monitor selftest"),
                              (["freeze", "1"], "ctl0 kpm-monitor freeze_on_kill=1"),
-                             (["freeze", "0"], "ctl0 kpm-monitor freeze_on_kill=0")):
+                             (["freeze", "0"], "ctl0 kpm-monitor freeze_on_kill=0"),
+                             (["compat", "1"], "ctl0 kpm-monitor compat=1")):
             open(log, "w").close()
             rc, _, _ = run(HOST, "--adb", stub, "-s", "fakeserial", *args, env=env)
             check(rc == 0 and needle in open(log).read(),
@@ -457,6 +458,12 @@ def main():
               and open(os.path.join(td, peeks[0]), "rb").read() == open(V6, "rb").read()
               and "-s|fakeserial|shell|touch /data/local/tmp/.kpmmonpeek; cat /data/local/tmp/.kpmmonpeek" in open(log).read(),
               "peek 只读快照 .kpmmonpeek（非破坏性 drain）")
+        wdir = os.path.join(td, "watchout")
+        rc, out, _ = run(HOST, "--adb", stub, "-s", "fakeserial", "watch", "--max", "1",
+                         "--interval", "0", "-o", wdir, env=env)
+        check(rc == 0 and any(f.startswith("watch_") and f.endswith(".bin")
+                              for f in os.listdir(wdir)) if os.path.isdir(wdir) else False,
+              "watch 连续 dump 生成文件并解码")
         open(log, "w").close()
         rc, out, _ = run(HOST, "--adb", stub, "-s", "fakeserial", "dump",
                          "-o", td, "--prefix", "meta", "--meta", "--maps", M, env=env)
