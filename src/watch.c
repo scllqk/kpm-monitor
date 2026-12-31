@@ -493,6 +493,7 @@ static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
     return ready;
 }
 
+static inline void emit(u16_t type, const char *data, int len);
 /* v7.0.3 Phase 3b: 全量内容流（只在 after hook 调，buf 已是读到的真实内容）。
  * 不睡眠、只 nofault 读用户 buffer，每块 64B 发 BW_READ_FULL，按 fd 累计偏移。 */
 static void full_capture(u32_t pid, int fd, const char *ubuf, long n) {
