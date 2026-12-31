@@ -191,3 +191,19 @@ class TestV711(unittest.TestCase):
         self.assertNotIn(39, ks.T)
         self.assertEqual(ks.T.get(69), "STACK_EXT")
         self.assertEqual(ks.T.get(70), "CONTENT_RANGE")
+
+
+class TestV712SeqWrap(unittest.TestCase):
+    def _ev(self, typ, seq, ts, payload=b"", pid=4242):
+        d = payload.ljust(88, b"\0")
+        return struct.pack("<QIIIHH16s88s", ts, 10167, pid, seq, typ, 1, b"probe", d)
+
+    def test_cross_file_wrap_order(self):
+        f1 = self._ev(15, 0xFFFFFFF0, 100, b"life1") + self._ev(15, 0xFFFFFFF5, 110, b"life2")
+        f2 = self._ev(15, 3, 200, b"life3") + self._ev(15, 9, 210, b"life4")
+        with tempfile.TemporaryDirectory() as td:
+            p1 = os.path.join(td, "a.bin"); p2 = os.path.join(td, "b.bin")
+            open(p1, "wb").write(f1); open(p2, "wb").write(f2)
+            evs, dupes, strides = ks.load_events([p2, p1])   # 传入顺序故意反着
+            self.assertEqual([e.seq for e in evs],
+                             [0xFFFFFFF0, 0xFFFFFFF5, (1 << 32) + 3, (1 << 32) + 9])
