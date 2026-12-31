@@ -55,6 +55,7 @@ struct bw_ring_hdr {
 };
 
 struct bw_file;
+static int bw_daemon_fn(void *unused);
 static struct bw_file *(*g_filp_open_p)(const char *, int, unsigned int) = 0;
 static int (*g_filp_close_p)(struct bw_file *, void *) = 0;
 static long (*g_kernel_write_p)(struct bw_file *, const void *, bw_ulong_t, long *) = 0;
