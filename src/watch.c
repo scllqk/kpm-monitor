@@ -111,7 +111,17 @@ enum {
     BW_STACK = 41,          /* v6.0 F1: 有界用户态 FP 栈回溯 */
     BW_CLONE_RET = 42,      /* v6.0 F2: clone 返回子 pid/tid */
     BW_MINCORE = 43,        /* v6.0 F5: mincore VMA 间隙探测 */
-    BW_PIDFD_SIGNAL = 44    /* v6.0 F5: pidfd_send_signal 第二条致命信号路径 */
+    BW_PIDFD_SIGNAL = 44,   /* v6.0 F5: pidfd_send_signal 第二条致命信号路径 */
+    BW_MPROTECT = 45,       /* v7.0.2 Phase 2: RWX/JIT/inline-hook/anti-dump */
+    BW_MMAP = 46,           /* v7.0.2: 注入映射/memfd */
+    BW_IOCTL = 47,          /* v7.0.2: /proc/self/mem 等控制面 */
+    BW_FCNTL = 48,          /* v7.0.2: fd 复制/克隆/状态 */
+    BW_BIND = 49,           /* v7.0.2: 端口绑定（frida-server 端口检测） */
+    BW_GETSOCKOPT = 50,     /* v7.0.2: SO_DEBUG/(sockopt) 反调试 */
+    BW_ACCEPT4 = 51,        /* v7.0.2: 入站连接观测 */
+    BW_SIGPROCMASK = 52,    /* v7.0.2: 信号屏蔽 */
+    BW_WAIT4 = 53,          /* v7.0.2: 子进程等待/ptrace 检测 */
+    BW_PROCVMREAD = 54      /* v7.0.2: 跨进程内存读取 */
 };
 #define BW_READ_SAMPLE_CAP 512
 #define BW_PROC_SAMPLE_CAP 512
@@ -494,6 +504,7 @@ void bw_hook_fd_path(u32_t pid, int fd, char *out, int outlen) { fd_get(pid, fd,
 static bw_u16_t stage_of(u16_t type) {
     if (type >= 32 && type <= 34) return BW_STAGE_EXTRA;       /* SIGACTION/SIGALTSTACK/SCHEDAFF */
     if (type == 37 || type == 38 || type == 39) return BW_STAGE_EXTRA; /* PRCTL/PERSON/KCMP */
+    if (type >= 45 && type <= 54) return BW_STAGE_EXTRA;             /* v7.0.2 Phase 2 */
     if (type == 6 || type == 7 || type == 8 || type == 19 || type == 20 ||
         type == 21 || type == 17 || type == 31 || type == 42 || type == 29 || type == 16)
         return BW_STAGE_PROC;                                  /* 网络/进程/PTRACE/GETDENTS/CLOSE */
@@ -528,6 +539,9 @@ int bw_hook_uid_wanted(u32_t uid, u16_t type) {
     case BW_SOCKET: case BW_CONNECT: case BW_SENDTO: case BW_GETDENTS:
     case BW_STATX: case BW_READ: case BW_READS: case BW_CLOSE: case BW_OPENAT2:
     case BW_READ_SAMPLE: case BW_PROC_READ: case BW_DIRENT: case BW_CALLER:
+    case BW_MPROTECT: case BW_MMAP: case BW_IOCTL: case BW_FCNTL:
+    case BW_BIND: case BW_GETSOCKOPT: case BW_ACCEPT4: case BW_SIGPROCMASK:
+    case BW_WAIT4: case BW_PROCVMREAD:
         return uid > 10000;
     default:
         return 1;
@@ -1455,6 +1469,65 @@ static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW
 
 /* ---------- 安装/卸载/控制 ---------- */
 struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; int optional; int nr; };
+/* v7.0.2 Phase 2: 纯参数事件，不读用户 buffer，固定 88B 载荷 (u64 槽位) */
+static void emit_u64s(u16_t type, const ulong_t *v, int n) {
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    for (int i = 0; i < n && i * 8 + 8 <= PAYLOAD; i++)
+        *(ulong_t *)&d[i * 8] = v[i];
+    emit(type, d, PAYLOAD);
+}
+static void on_mprotect(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[3] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2) };
+    emit_u64s(BW_MPROTECT, v, 3);
+}
+static void on_mmap(hook_fargs6_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[6] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2),
+                     sysarg(a, 3), sysarg(a, 4), sysarg(a, 5) };
+    emit_u64s(BW_MMAP, v, 6);
+}
+static void on_ioctl(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[3] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2) };
+    emit_u64s(BW_IOCTL, v, 3);
+}
+static void on_fcntl(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[3] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2) };
+    emit_u64s(BW_FCNTL, v, 3);
+}
+static void on_bind(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[3] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2) };
+    emit_u64s(BW_BIND, v, 3);
+}
+static void on_getsockopt(hook_fargs5_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[4] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), sysarg(a, 4) };
+    emit_u64s(BW_GETSOCKOPT, v, 4);
+}
+static void on_accept4(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[3] = { sysarg(a, 0), sysarg(a, 2), sysarg(a, 3) };
+    emit_u64s(BW_ACCEPT4, v, 3);
+}
+static void on_sigprocmask(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[3] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2) };
+    emit_u64s(BW_SIGPROCMASK, v, 3);
+}
+static void on_wait4(hook_fargs4_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[4] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), sysarg(a, 3) };
+    emit_u64s(BW_WAIT4, v, 4);
+}
+static void on_procvmread(hook_fargs6_t *a, void *ud) {
+    (void)ud;
+    ulong_t v[4] = { sysarg(a, 0), sysarg(a, 2), sysarg(a, 4), sysarg(a, 5) };
+    emit_u64s(BW_PROCVMREAD, v, 4);
+}
 static struct hook_ent ents[] = {
     {"sys_openat", 4, on_openat, on_openat_after, 0, 0, 0, 0, 56},
     {"sys_read", 3, on_read, on_read_after, 0, 0, 0, 0, 63},
@@ -1487,6 +1560,16 @@ static struct hook_ent ents[] = {
     {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424, 0, 424},
     {"sys_openat2", 6, on_openat, 0, 0, 0, 437, 1, 437},
     {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272, 0, 272},
+    {"sys_mprotect", 3, on_mprotect, 0, 0, 0, 226, 0, 226},
+    {"sys_mmap", 6, on_mmap, 0, 0, 0, 222, 0, 222},
+    {"sys_ioctl", 3, on_ioctl, 0, 0, 0, 29, 0, 29},
+    {"sys_fcntl", 3, on_fcntl, 0, 0, 0, 25, 0, 25},
+    {"sys_bind", 3, on_bind, 0, 0, 0, 200, 0, 200},
+    {"sys_getsockopt", 5, on_getsockopt, 0, 0, 0, 209, 0, 209},
+    {"sys_accept4", 4, on_accept4, 0, 0, 0, 242, 0, 242},
+    {"sys_rt_sigprocmask", 4, on_sigprocmask, 0, 0, 0, 135, 0, 135},
+    {"sys_wait4", 4, on_wait4, 0, 0, 0, 260, 0, 260},
+    {"sys_process_vm_readv", 6, on_procvmread, 0, 0, 0, 270, 0, 270},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1558,7 +1641,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.0.1-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.0.2-selftest", 0);
         } else {
             goto do_status;
         }
@@ -1625,7 +1708,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.0.1 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.0.2 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -1656,7 +1739,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
             found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v7.0.1-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v7.0.2-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -1676,5 +1759,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.0.1 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.0.2 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }

@@ -67,7 +67,9 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      30:"PATH_RET", 31:"CLONE_THREAD",
      32:"SIGACTION", 33:"SIGALTSTACK", 34:"SCHEDAFF", 35:"PREAD", 36:"PREAD_SAMPLE",
      37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER",
-     41:"STACK", 42:"CLONE_RET", 43:"MINCORE", 44:"PIDFD_SIGNAL"}
+     41:"STACK", 42:"CLONE_RET", 43:"MINCORE", 44:"PIDFD_SIGNAL",
+     45:"MPROTECT", 46:"MMAP", 47:"IOCTL", 48:"FCNTL", 49:"BIND",
+     50:"GETSOCKOPT", 51:"ACCEPT4", 52:"SIGPROCMASK", 53:"WAIT4", 54:"PROCVMREAD"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
@@ -150,6 +152,43 @@ def decode_value(typ, d):
     if typ == 44:  # PIDFD_SIGNAL(v6.0): pidfd(4)@0|sig(4)@4|flags(4)@8
         pidfd, sig, flags = struct.unpack_from("<iii", d)
         return f"pidfd={pidfd} sig={sig}({SIG.get(sig,'?')}) flags=0x{flags:x}"
+    if typ == 45:  # MPROTECT(v7.0.2): addr,len,prot (u64 slots)
+        addr, ln, prot = struct.unpack_from("<QQQ", d)
+        pn = {0:"PROT_NONE",1:"R",2:"W",3:"RW",4:"X",5:"RX",6:"WX",7:"RWX"}.get(prot, str(prot))
+        rwx = " <<<RWX" if (prot & 4) and (prot & 2) else ""
+        return f"addr=0x{addr:x} len=0x{ln:x} prot=0x{prot:x}({pn}){rwx}"
+    if typ == 46:  # MMAP(v7.0.2): addr,len,prot,flags,fd,off
+        addr, ln, prot, flags, fd, off = struct.unpack_from("<QQQQQq", d)
+        pn = {0:"PROT_NONE",1:"R",2:"W",3:"RW",4:"X",5:"RX",6:"WX",7:"RWX"}.get(prot, str(prot))
+        return (f"addr=0x{addr:x} len=0x{ln:x} prot=0x{prot:x}({pn}) "
+                f"flags=0x{flags:x} fd={fd} off=0x{off & 0xffffffffffffffff:x}")
+    if typ == 47:  # IOCTL(v7.0.2): fd,req,arg
+        fd, req, arg = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} req=0x{req:x} arg=0x{arg:x}"
+    if typ == 48:  # FCNTL(v7.0.2): fd,cmd,arg
+        fd, cmd, arg = struct.unpack_from("<QQQ", d)
+        CMDS = {0:"F_DUPFD",1:"F_GETFD",2:"F_SETFD",3:"F_GETFL",4:"F_SETFL",
+                5:"F_GETLK",6:"F_SETLK",7:"F_SETLKW",10:"F_DUPFD_CLOEXEC"}
+        return f"fd={fd} cmd={cmd}({CMDS.get(cmd,'?')}) arg=0x{arg:x}"
+    if typ == 49:  # BIND(v7.0.2): fd,sockaddr_ptr,addrlen
+        fd, sa, alen = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} sockaddr=0x{sa:x} addrlen={alen}"
+    if typ == 50:  # GETSOCKOPT(v7.0.2): fd,level,optname,optval
+        fd, lvl, opt, val = struct.unpack_from("<QQQQ", d)
+        return f"fd={fd} level={lvl} optname={opt} optval=0x{val:x}"
+    if typ == 51:  # ACCEPT4(v7.0.2): fd,peerlen,flags
+        fd, plen, flags = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} peerlen={plen} flags=0x{flags:x}"
+    if typ == 52:  # SIGPROCMASK(v7.0.2): how,set,oldset
+        how, st, old = struct.unpack_from("<QQQ", d)
+        HN = {0:"SIG_BLOCK",1:"SIG_UNBLOCK",2:"SIG_SETMASK"}
+        return f"how={how}({HN.get(how,'?')}) set=0x{st:x} oldset=0x{old:x}"
+    if typ == 53:  # WAIT4(v7.0.2): pid,status_ptr,options,rusage
+        pid, st, opt, ru = struct.unpack_from("<QqQQ", d)
+        return f"pid={pid} status=0x{st:x} options=0x{opt:x} rusage=0x{ru:x}"
+    if typ == 54:  # PROCVMREAD(v7.0.2): pid,liovcnt,riovcnt,flags
+        pid, li, ri, fl = struct.unpack_from("<QQQQ", d)
+        return f"pid={pid} liovcnt={li} riovcnt={ri} flags=0x{fl:x}"
     if typ == 30:  # PATH_RET: orig_type(4)|ret(8)@4|statxmask(4)@12|path(60)@16
         ot = struct.unpack_from("<i", d)[0]
         ret = struct.unpack_from("<q", d, 4)[0]
@@ -1166,7 +1205,7 @@ def main():
 
     for e in events:
         if mode == "sig" and e[4] not in SIGTYPES: continue
-        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,41,42,43,44): continue
+        if mode == "path" and e[4] not in PATHTYPES and e[4] not in (6,17,19,23,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,41,42,43,44,45,46,47,48,49,50,51,52,53,54): continue
         print(line(e, clock=clock))
 
 if __name__ == "__main__":
