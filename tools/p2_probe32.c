@@ -19,7 +19,8 @@ int main(void) {
     int fd = open("/proc/self/status", O_RDONLY);
     char buf[256];
     if (fd >= 0) { ssize_t r = read(fd, buf, sizeof buf); (void)r; close(fd); }
-    int fd2 = open("/data/local/tmp/p2_32.txt", O_CREAT | O_RDWR, 0644);
+    int fd2 = open("/proc/self/maps", O_RDONLY);
+    if (fd2 < 0) fd2 = open("/dev/null", O_RDONLY);
     if (fd2 >= 0) {
         struct iovec iov[2] = {{buf, 64}, {buf + 64, 64}};
         syscall(__NR_readv, fd2, iov, 2);

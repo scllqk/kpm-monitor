@@ -939,10 +939,18 @@ static ulong_t pt_regs_44(int nr) {
  * All user reads are nofault, outside any lock; <=7 frames; marked in d[81]. */
 #define BW_STACK_CAP 256u
 static ulong_t dbg_stack_cap = 0;
+static ulong_t stack_norm_addr(ulong_t c) {
+    if (c < 0x100000000UL) {           /* v7.0.7: 32 位 ARM/Thumb 返回地址（bit0=Thumb） */
+        if (c & 1UL) c &= ~1UL;
+        if (c < 0x10000UL || (c & 1UL)) return 0;   /* 任意 2B 对齐（ARM32 4B / Thumb 2B） */
+        return c;
+    }
+    if ((c & 3UL) != 0) return 0;      /* aarch64 指令 4B 对齐 */
+    return c;
+}
 static int stack_code_like(ulong_t c, ulong_t pc, ulong_t sp) {
     (void)pc;
     if (c < 0x10000UL || c >= 0x800000000000UL) return 0;
-    if ((c & 3UL) != 0) return 0;                    /* aarch64 instructions are 4B aligned */
     /* 代码段横跨多个 1TB VA 桶(本机 0x762..0x77f)，不能按 pc>>40 过滤；
      * 改为排除距当前 sp 1MB 内的栈/堆邻域指针（Android 线程栈常见 1MB）。 */
     ulong_t diff = c > sp ? c - sp : sp - c;
@@ -962,8 +970,9 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
         ulong_t pair[2];
         if (user_read_p(pair, (const void *)cur, 16) != 0) break;
         ulong_t next_fp = pair[0], ret_pc = pair[1];
-        if (stack_code_like(ret_pc, pc, sp)) {
-            *(ulong_t *)&d[24 + n * 8] = ret_pc;
+        ulong_t nret = stack_norm_addr(ret_pc);
+        if (nret && stack_code_like(nret, pc, sp)) {
+            *(ulong_t *)&d[24 + n * 8] = nret;
             n++;
         }
         if (!next_fp || next_fp <= cur || next_fp >= 0x800000000000UL) break;
@@ -978,8 +987,8 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
         for (int blk = 0; blk < 32 && n < 7; blk++) {
             if (user_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
             for (int w = 0; w < 8 && n < 7; w++) {
-                ulong_t c = words[w];
-                if (!stack_code_like(c, pc, sp)) continue;
+                ulong_t c = stack_norm_addr(words[w]);
+                if (!c || !stack_code_like(c, pc, sp)) continue;
                 if (c == pc || c == lr) continue;
                 int dup = 0;
                 for (int j = 0; j < n; j++) {
@@ -1915,18 +1924,18 @@ static struct hook_ent ents[] = {
     {"sys_getpeername", 3, on_getpeername, 0, 0, 0, 205, 0, 205},
     /* v7.0.7 P2: 32 位 compat 专用包装（optional，缺失则跳过） */
     {"__arm64_compat_sys_openat", 4, on_c_openat, on_openat_after, 0, 0, 0, 1, 56},
-    {"__arm64_compat_sys_execve", 3, on_c_execve, 0, 0, 0, 1, 221},
-    {"__arm64_compat_sys_fcntl", 3, on_c_fcntl, 0, 0, 0, 1, 25},
-    {"__arm64_compat_sys_fcntl64", 3, on_c_fcntl, 0, 0, 0, 1, 25},
-    {"__arm64_compat_sys_ioctl", 3, on_c_ioctl, 0, 0, 0, 1, 29},
-    {"__arm64_compat_sys_getsockopt", 5, on_c_getsockopt, 0, 0, 0, 1, 209},
-    {"__arm64_compat_sys_readv", 3, on_c_readv, 0, 0, 0, 1, 65},
-    {"__arm64_compat_sys_preadv", 4, on_c_preadv, 0, 0, 0, 1, 69},
-    {"__arm64_compat_sys_preadv2", 5, on_c_preadv2, 0, 0, 0, 1, 286},
-    {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 1, 270},
+    {"__arm64_compat_sys_execve", 3, on_c_execve, 0, 0, 0, 0, 1, 221},
+    {"__arm64_compat_sys_fcntl", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25},
+    {"__arm64_compat_sys_fcntl64", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25},
+    {"__arm64_compat_sys_ioctl", 3, on_c_ioctl, 0, 0, 0, 0, 1, 29},
+    {"__arm64_compat_sys_getsockopt", 5, on_c_getsockopt, 0, 0, 0, 0, 1, 209},
+    {"__arm64_compat_sys_readv", 3, on_c_readv, 0, 0, 0, 0, 1, 65},
+    {"__arm64_compat_sys_preadv", 4, on_c_preadv, 0, 0, 0, 0, 1, 69},
+    {"__arm64_compat_sys_preadv2", 5, on_c_preadv2, 0, 0, 0, 0, 1, 286},
+    {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 0, 1, 270},
     {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
-    {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 1, 222},
+    {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
