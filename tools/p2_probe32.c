@@ -25,6 +25,9 @@ int main(void) {
         struct iovec iov[2] = {{buf, 64}, {buf + 64, 64}};
         syscall(__NR_readv, fd2, iov, 2);
         syscall(__NR_preadv, fd2, iov, 1, (long)0);
+        pread(fd2, buf, 64, 4096);                    /* aarch32 pread64 */
+        { long rr = syscall(180, fd2, buf, 64, (long)0, (long)4096, (long)0);
+          printf("pread64 syscall=%ld errno=%d\n", rr, errno); }
         ioctl(fd2, 0x5401, 0);
         fcntl(fd2, F_GETFL, 0);
         close(fd2);

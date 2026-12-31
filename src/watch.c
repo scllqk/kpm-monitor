@@ -1918,7 +1918,8 @@ static void on_c_pread64(hook_fargs5_t *a, void *ud) {
     char d[PAYLOAD];
     for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
     int fd = (int)sysarg(a, 0);
-    ulong_t off = sysarg(a, 3) | (sysarg(a, 4) << 32);
+    /* AAPCS/EABI: 64 位 offset 为第 4 个参数，须偶寄存器对齐 → r4:r5（r3 为填充） */
+    ulong_t off = sysarg(a, 4) | (sysarg(a, 5) << 32);
     *(int *)&d[0] = fd;
     *(int *)&d[4] = (int)sysarg(a, 2);
     *(ulong_t *)&d[8] = off;
