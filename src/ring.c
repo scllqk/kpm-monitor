@@ -22,6 +22,7 @@
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <asm/current.h>
+#include <linux/sched.h>
 
 #include <bw_ring.h>
 #include <bw_filter.h>
@@ -148,13 +149,10 @@ static void *resolve_vzalloc(void) {
 /* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
  * /data/local/tmp (kernel_write returns -EACCES). Capture the kpatch process's
  * root cred in init (process context) and temporarily override it during writes.
- * Use KP's exported `task_struct_offset.cred_offset` (int16_t at offset 10) —
- * never scan task_struct memory (16KB blind scan caused a translation-fault Oops).
+ * Use KP's `task_struct_offset.cred_offset` (resolved at KPM load).
  */
 static const void *capture_kpatch_cred(void) {
-    void *tso = (void *)kallsyms_lookup_name("task_struct_offset");
-    if (!tso) return 0;
-    short off = *(const short *)((const char *)tso + 10);  /* cred_offset */
+    int off = (int)task_struct_offset.cred_offset;
     if (off <= 0 || off > 16384) return 0;
     bw_ulong_t task = (bw_ulong_t)get_current();
     if (!task) return 0;
