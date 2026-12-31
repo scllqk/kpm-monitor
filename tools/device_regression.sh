@@ -1,11 +1,14 @@
 #!/bin/sh
 # kpm-monitor 真机回归脚本（v7.0.6+）
-# 用法: tools/device_regression.sh <adb-serial> <kpm-monitor.kpm>
-# 步骤: 连接 -> 推送 -> 加载 -> 校验 resolve/selftest -> 触发事件 -> dump -> 卸载 -> 检查 panic_on_oops/kpm list
+# 用法: tools/device_regression.sh <adb-serial> <kpm-monitor.kpm> [p2_probe32] [p2_probe_vec]
+# 步骤: 连接 -> 推送 -> 加载 -> 校验 resolve/selftest -> 触发事件 -> dump -> full cap
+#       -> (可选) 32 位探针 + extra 解钩/重挂 + 向量读全量流 -> 卸载 -> 检查 panic_on_oops/kpm list
 # 退出码 0 表示全部通过；任何一步失败立即非零退出。不会修改 panic_on_oops，也不配置开机自启。
 set -e
 SERIAL="${1:?usage: device_regression.sh <serial> <kpm-monitor.kpm>}"
 KPM="${2:?usage: device_regression.sh <serial> <kpm-monitor.kpm>}"
+PROBE32="${3:-}"
+PROBE_VEC="${4:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KP="/data/adb/modules/KPatch-Next/bin/kpatch"
 REMOTE="/data/local/tmp/kpm-monitor-reg.kpm"
@@ -82,6 +85,81 @@ echo "$READOUT" | grep -q 'bytes=65536' || die "full stream not capped at 65536"
 echo "$READOUT" | grep -q '\[TRUNCATED\]' || die "full stream truncation marker missing"
 echo "$READOUT" | grep -q 'path=/data/local/tmp/reg_full.bin' || die "full stream path missing"
 say "full stream: $(echo "$READOUT" | grep '^===' | head -1)"
+
+if [ -n "$PROBE32" ]; then
+  say "32-bit compat probe"
+  [ -f "$PROBE32" ] || die "probe32 not found: $PROBE32"
+  adb_s push "$PROBE32" /data/local/tmp/kpm_probe32 >/dev/null
+  sh0 "chmod 755 /data/local/tmp/kpm_probe32; \
+       $KP kpm ctl0 kpm-monitor extra=1 >/dev/null; \
+       $KP kpm ctl0 kpm-monitor clear >/dev/null; \
+       $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+       su 10167 /data/local/tmp/kpm_probe32 >/dev/null" >/dev/null || true
+  "$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix p32 >/dev/null \
+    || die "p32 dump failed"
+  PBIN=$(ls -t "$OUTDIR"/p32_*.bin 2>/dev/null | head -1)
+  POUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$PBIN" all 2>/dev/null || true)
+  echo "$POUT" | grep -q 'p2_probe32' || die "probe32 events missing"
+  echo "$POUT" | grep -q '\[32b\]' || die "compat tag [32b] missing"
+  echo "$POUT" | grep -q 'PREAD' || die "aarch32 pread64 event missing"
+  echo "$POUT" | grep -q 'GETDENTS' || die "compat getdents event missing"
+  echo "$POUT" | grep -q 'DIRENT' || die "compat DIRENT missing"
+  echo "$POUT" | grep -q '/nonexistent_kpm_probe' || die "compat execveat path event missing"
+  say "compat: $(echo "$POUT" | grep -c '\[32b\]') tagged events"
+
+  say "extra=0 unhook / extra=1 rehook"
+  sh0 "$KP kpm ctl0 kpm-monitor extra=0 >/dev/null; \
+       $KP kpm ctl0 kpm-monitor clear >/dev/null; \
+       $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+       su 10167 /data/local/tmp/kpm_probe32 >/dev/null; \
+       $KP kpm ctl0 kpm-monitor extra=1 >/dev/null" >/dev/null || true
+  "$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix off >/dev/null \
+    || die "extra0 dump failed"
+  OBIN=$(ls -t "$OUTDIR"/off_*.bin 2>/dev/null | head -1)
+  OOUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$OBIN" all 2>/dev/null || true)
+  echo "$OOUT" | grep -q 'p2_probe32' || die "extra0 probe32 events missing"
+  echo "$OOUT" | grep -qE 'MPROTECT|MMAP' && die "extra=0 still emitted EXTRA events"
+  sh0 "$KP kpm ctl0 kpm-monitor extra=1 >/dev/null; \
+       $KP kpm ctl0 kpm-monitor clear >/dev/null; \
+       $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+       su 10167 /data/local/tmp/kpm_probe32 >/dev/null" >/dev/null || true
+  "$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix on >/dev/null \
+    || die "extra1 dump failed"
+  ONBIN=$(ls -t "$OUTDIR"/on_*.bin 2>/dev/null | head -1)
+  ONOUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$ONBIN" all 2>/dev/null || true)
+  echo "$ONOUT" | grep -q 'MPROTECT' || die "extra=1 rehook did not restore EXTRA events"
+  say "extra rehook OK"
+  adb_s shell rm -f /data/local/tmp/kpm_probe32 >/dev/null 2>&1 || true
+fi
+
+if [ -n "$PROBE_VEC" ]; then
+  say "vector read full-content streams (readv/preadv/preadv2)"
+  [ -f "$PROBE_VEC" ] || die "probe_vec not found: $PROBE_VEC"
+  adb_s push "$PROBE_VEC" /data/local/tmp/kpm_probe_vec >/dev/null
+  EXP=$("$PY" -c "import hashlib;print(hashlib.sha256(b'\\0'*100000).hexdigest()[:16])")
+  for MODE in readv preadv preadv2; do
+    sh0 "chmod 755 /data/local/tmp/kpm_probe_vec; \
+         dd if=/dev/zero of=/data/local/tmp/vec_full.bin bs=1000 count=100 2>/dev/null; \
+         chmod 644 /data/local/tmp/vec_full.bin; \
+         $KP kpm ctl0 kpm-monitor clear >/dev/null; \
+         $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullpath=vec_full >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullcap=131072 >/dev/null; \
+         $KP kpm ctl0 kpm-monitor full=1 >/dev/null; \
+         su 10167 /data/local/tmp/kpm_probe_vec $MODE /data/local/tmp/vec_full.bin >/dev/null; \
+         $KP kpm ctl0 kpm-monitor full=0 >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullpath= >/dev/null; \
+         $KP kpm ctl0 kpm-monitor fullcap=0 >/dev/null" >/dev/null || true
+    "$PY" "$ROOT/tools/kpmmon.py" -s "$SERIAL" --su dump --output-dir "$OUTDIR" --prefix "vec_$MODE" >/dev/null \
+      || die "vec $MODE dump failed"
+    VBIN=$(ls -t "$OUTDIR"/vec_${MODE}_*.bin 2>/dev/null | head -1)
+    VOUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$VBIN" read 2>/dev/null || true)
+    echo "$VOUT" | grep -q 'bytes=100000' || die "$MODE stream incomplete: $(echo "$VOUT" | grep '^===' | head -1)"
+    echo "$VOUT" | grep -q "sha256=$EXP" || die "$MODE sha256 mismatch (expect $EXP): $(echo "$VOUT" | grep '^===' | head -1)"
+    say "$MODE: $(echo "$VOUT" | grep '^===' | head -1)"
+  done
+  sh0 "rm -f /data/local/tmp/vec_full.bin /data/local/tmp/kpm_probe_vec" >/dev/null 2>&1 || true
+fi
 
 say "unload"
 sh0 "$KP kpm unload kpm-monitor; echo RC=\$?" | grep -q 'RC=0' || die "unload failed"

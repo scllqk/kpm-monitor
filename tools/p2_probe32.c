@@ -39,6 +39,8 @@ int main(void) {
         int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
         if (dfd >= 0) { char dbuf[1024]; syscall(141, dfd, dbuf, (long)sizeof dbuf); close(dfd); }
     }
+    /* v7.10.0: compat execveat（ENOENT 也会触发 before 钩子） */
+    syscall(387, AT_FDCWD, "/nonexistent_kpm_probe", (long)0, (long)0, (long)0);
     void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != MAP_FAILED) mprotect(p, 4096, PROT_READ);
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);
