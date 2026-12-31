@@ -69,7 +69,8 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      37:"PRCTL", 38:"PERSON", 39:"KCMP", 40:"CALLER",
      41:"STACK", 42:"CLONE_RET", 43:"MINCORE", 44:"PIDFD_SIGNAL",
      45:"MPROTECT", 46:"MMAP", 47:"IOCTL", 48:"FCNTL", 49:"BIND",
-     50:"GETSOCKOPT", 51:"ACCEPT4", 52:"SIGPROCMASK", 53:"WAIT4", 54:"PROCVMREAD"}
+     50:"GETSOCKOPT", 51:"ACCEPT4", 52:"SIGPROCMASK", 53:"WAIT4", 54:"PROCVMREAD",
+     55:"READ_FULL"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
@@ -152,6 +153,14 @@ def decode_value(typ, d):
     if typ == 44:  # PIDFD_SIGNAL(v6.0): pidfd(4)@0|sig(4)@4|flags(4)@8
         pidfd, sig, flags = struct.unpack_from("<iii", d)
         return f"pidfd={pidfd} sig={sig}({SIG.get(sig,'?')}) flags=0x{flags:x}"
+    if typ == 55:  # READ_FULL(v7.0.3): fd(4)|len(4)|off(u64)@8|chunk(4)@16|flags(4)@20|data[64]@24
+        fd, ln = struct.unpack_from("<ii", d)
+        off = struct.unpack_from("<Q", d, 8)[0]
+        chunk, flags = struct.unpack_from("<II", d, 16)
+        raw = d[24:24 + (ln if 0 < ln <= 64 else 64)]
+        sample = "".join(chr(c) if 32 <= c < 127 else "." for c in raw)
+        return (f"fd={fd} len={ln} off={off} chunk={chunk} flags={flags} "
+                f"hex={raw.hex()} ascii={sample}")
     if typ == 45:  # MPROTECT(v7.0.2): addr,len,prot (u64 slots)
         addr, ln, prot = struct.unpack_from("<QQQ", d)
         pn = {0:"PROT_NONE",1:"R",2:"W",3:"RW",4:"X",5:"RX",6:"WX",7:"RWX"}.get(prot, str(prot))
@@ -1175,19 +1184,26 @@ def main():
         return
 
     if mode == "read":
-        # 按 (pid,fd) 把采样块按 seq 顺序拼成字节流，再按可打印串切分。
+        # 按 (pid,fd) 把采样块按偏移/seq 顺序拼成字节流，再按可打印串切分。
+        # type 55 (READ_FULL) 用 off 排序并可用 KPMMON_READ_OUT 导出原始字节。
         groups = defaultdict(list)
         for ts, uid, pid, seq, typ, n, comm, val in (e[:8] for e in events):
-            if typ not in (25, 26): continue
+            if typ not in (25, 26, 55): continue
             try:
                 fd = int(val.split("fd=")[1].split()[0])
                 hx = val.split("hex=")[1].split()[0]
-                groups[(pid, fd)].append((seq, bytes.fromhex(hx)))
+                off = seq
+                if typ == 55 and "off=" in val:
+                    off = int(val.split("off=")[1].split()[0])
+                groups[(pid, fd)].append((off, seq, bytes.fromhex(hx)))
             except (IndexError, ValueError):
                 continue
+        outdir = os.environ.get("KPMMON_READ_OUT")
+        if outdir:
+            os.makedirs(outdir, exist_ok=True)
         for (pid, fd), chunks in sorted(groups.items()):
             chunks.sort()
-            blob = b"".join(c for _, c in chunks)
+            blob = b"".join(c for _, _, c in chunks)
             runs, cur = [], bytearray()
             for ch in blob:
                 if 32 <= ch < 127:
@@ -1197,10 +1213,15 @@ def main():
                     cur = bytearray()
             if len(cur) >= 4: runs.append(cur.decode(errors="replace"))
             print(f"=== pid={pid} fd={fd} chunks={len(chunks)} bytes={len(blob)} ===")
+            if outdir:
+                path = os.path.join(outdir, f"{pid}_{fd}.bin")
+                with open(path, "wb") as f:
+                    f.write(blob)
+                print(f"  raw -> {path}")
             for s in runs:
                 print("  " + s)
         if not groups:
-            print("没有 READ_SAMPLE/MAPS_SAMPLE 事件——确认采样版已加载并复现了扫描")
+            print("没有 READ_SAMPLE/MAPS_SAMPLE/READ_FULL 事件——确认采样版已加载并复现了扫描")
         return
 
     for e in events:

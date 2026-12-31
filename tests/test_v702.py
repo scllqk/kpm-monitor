@@ -66,5 +66,34 @@ class TestV702(unittest.TestCase):
         self.assertIn("events=10", out)
 
 
+class TestReadFull(unittest.TestCase):
+    def _ev(self, seq, off, chunk, data):
+        d = struct.pack("<iiQII", 7, len(data), off, chunk, 0) + data.ljust(64, b"\0")
+        return struct.pack("<QIIIHH16s88s", 0, 10167, 300 + seq, seq, 55, 1, b"cat", d)
+
+    def test_decoder_and_reassembly(self):
+        blob = b"TracerPid:\t0\nName:\tcat\n" + b"X" * 40
+        evs = b"".join(self._ev(i + 1, i * 64, i, blob[i * 64:(i + 1) * 64])
+                       for i in range((len(blob) + 63) // 64))
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(evs)
+            path = f.name
+        try:
+            out = subprocess.run([sys.executable, SHOW, path, "all"],
+                                 capture_output=True, text=True, check=True).stdout
+            self.assertIn("READ_FULL", out)
+            self.assertIn("off=0", out)
+            with tempfile.TemporaryDirectory() as td:
+                env = dict(os.environ, KPMMON_READ_OUT=td)
+                out2 = subprocess.run([sys.executable, SHOW, path, "read"],
+                                      capture_output=True, text=True, check=True,
+                                      env=env).stdout
+                self.assertIn("TracerPid", out2)
+                raw = open(os.path.join(td, "300_7.bin"), "rb").read()
+                self.assertEqual(raw[:len(blob)], blob)
+        finally:
+            os.unlink(path)
+
+
 if __name__ == "__main__":
     unittest.main()
