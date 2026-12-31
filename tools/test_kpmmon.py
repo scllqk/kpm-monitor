@@ -440,7 +440,8 @@ def main():
         open(log, "w").close()
         rc, _, _ = run(HOST, "--adb", stub, "-s", "fakeserial", "arm", str(V6_UID),
                        "--mark", "probeA", "--launch", "echo launched", env=env)
-        lines = open(log).read().splitlines()
+        lines = [l for l in open(log).read().splitlines()
+                 if not l.endswith("|shell|id -u") and not l.endswith("|shell|su -c id -u")]
         check(rc == 0 and len(lines) == 4
               and "ctl0 kpm-monitor clear" in lines[0]
               and f"ctl0 kpm-monitor uid={V6_UID}" in lines[1]
