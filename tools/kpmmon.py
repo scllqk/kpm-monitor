@@ -345,11 +345,14 @@ def main(argv=None):
     a = build_parser().parse_args(argv)
     # v7.0.7: adb shell 非 root 时自动启用 su -c（--no-su 关闭），避免 dump 静默 0 字节
     if hasattr(a, "su") and not a.su and not getattr(a, "no_su", False):
-        r = run_remote("id -u", a.serial, a.adb)
-        if r.returncode == 0 and r.stdout.strip() != b"0":
-            r2 = run_remote("su -c id -u", a.serial, a.adb)
-            if r2.returncode == 0 and r2.stdout.strip() == b"0":
-                a.su = True
+        try:
+            r = run_remote("id -u", a.serial, a.adb)
+            if r.returncode == 0 and r.stdout.strip() != b"0":
+                r2 = run_remote("su -c id -u", a.serial, a.adb)
+                if r2.returncode == 0 and r2.stdout.strip() == b"0":
+                    a.su = True
+        except Exception:
+            pass   # 无 adb/无设备时跳过自动检测（测试/离线环境）
     return a.func(a)
 
 if __name__ == "__main__":
