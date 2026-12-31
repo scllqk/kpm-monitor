@@ -450,9 +450,8 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     struct bw_ring_hdr *h = &g_hdr[cpu];
     bw_ulong_t used = __atomic_load_n(&h->head, __ATOMIC_RELAXED) -
                       __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
-    if (used >= g_per_cpu) { bw_account_drop(type, 0); goto out; }
-    /* v7.11.0: 高水位优先准入 —— 环用量 >=75% 时只放 CORE/PROC（class<=4），
-     * 采样/低价值噪声（class 5/6）提前丢弃，给信号/退出/路径事件留空间 */
+    /* v7.12.0: 满环不再 drop-new —— reserve_seq 走 drop-oldest 覆盖最旧槽（seqlock 保护）；
+     * >=75% 高水位时只放 CORE/PROC，采样/低价值噪声提前丢弃 */
     if (used >= (g_per_cpu >> 2) * 3 && !bw_is_priority(type)) {
         bw_account_drop(type, 1);
         goto out;
