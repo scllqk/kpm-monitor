@@ -30,9 +30,6 @@
 struct task_struct;
 
 #define BW_MAX_DRAIN_EVT 4096u      /* bounded batch (512KB bounce buffer) */
-#define BW_CHUNK_BYTES  (BW_CHUNK_SLOTS * sizeof(struct bw_slot))
-#define BW_MAX_BACKLOG  (BW_CHUNKS_PER_CPU * BW_CHUNK_SLOTS)
-#define BW_POOL_CAP     (BW_MAX_CPUS * BW_CHUNKS_PER_CPU)
 #define BW_STREAM_PATH  "/data/local/tmp/.kpmmonstream"
 #define BW_STREAM_FLAGS 0x441       /* O_WRONLY(1) | O_CREAT(0x40) | O_APPEND(0x400) */
 
@@ -90,8 +87,6 @@ static int g_dynamic = 0;
 /* 4.4 / no-vzalloc static fallback: 8 CPUs * 256 events ~= 272KB BSS */
 static struct bw_ring_hdr g_hdr_fb[8];
 static struct bw_slot g_slots_fb[8 * BW_MIN_PER_CPU];
-static struct bw_slot *g_chunks_fb[8 * BW_CHUNKS_PER_CPU];
-static struct bw_slot *g_pool_fb[8 * BW_CHUNKS_PER_CPU];
 static char g_bounce_fb[256 * BW_EVT_SZ];
 
 static volatile bw_u32_t evt_seq = 0;
@@ -162,113 +157,6 @@ static const void *capture_kpatch_cred(void) {
     __atomic_add_fetch((int *)cred, 1, __ATOMIC_RELAXED);
     g_cred_off = (bw_u32_t)off;
     return cred;
-}
-
-static void *chunk_zalloc(void) {
-    if (!g_vzalloc_p) return 0;
-    return g_vzalloc_p((bw_ulong_t)BW_CHUNK_BYTES);
-}
-
-static void daemon_wake(void) {
-    if (g_wake_up_process_p && g_daemon) g_wake_up_process_p(g_daemon);
-}
-
-static inline bw_ulong_t daif_save(void) {
-    bw_ulong_t f;
-    asm volatile("mrs %0, daif" : "=r"(f) :: "memory");
-    asm volatile("msr daifset, #2" ::: "memory");
-    return f;
-}
-static inline void daif_restore(bw_ulong_t f) {
-    asm volatile("msr daif, %0" :: "r"(f) : "memory");
-}
-
-/* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
- * /data/local/tmp (kernel_write returns -EACCES). Capture the kpatch process's
- * root cred in init (process context) and temporarily override it during writes.
- * Use KP's `task_struct_offset.cred_offset` (resolved at KPM load).
- */
-static const void *capture_kpatch_cred(void) {
-    int off = (int)task_struct_offset.cred_offset;
-    if (off <= 0 || off > 16384) return 0;
-    bw_ulong_t task = (bw_ulong_t)get_current();
-    if (!task) return 0;
-    const void *cred = *(const void * const *)((const char *)task + off);
-    if ((bw_ulong_t)cred < 0xffff000000000000UL) return 0;
-    /* kpatch exits right after load; pin cred->usage so kthread never holds a
-     * freed cred pointer in override_creds (would UAF in SELinux check). */
-    __atomic_add_fetch((int *)cred, 1, __ATOMIC_RELAXED);
-    g_cred_off = (bw_u32_t)off;
-    return cred;
-}
-
-static void *chunk_zalloc(void) {
-    if (!g_vzalloc_p) return 0;
-    return g_vzalloc_p((bw_ulong_t)BW_CHUNK_BYTES);
-}
-
-/* short non-blocking spinlock for pool push/pop (pointer ops only) */
-static void pool_lock(void) {
-    while (__atomic_exchange_n(&g_pool_lock, 1, __ATOMIC_ACQUIRE))
-        asm volatile("yield" ::: "memory");
-}
-static void pool_unlock(void) {
-    __atomic_store_n(&g_pool_lock, 0, __ATOMIC_RELEASE);
-}
-static void pool_push(struct bw_slot *p) {
-    if (!p) return;
-    pool_lock();
-    bw_u32_t t = g_pool_top;
-    if (t < BW_POOL_CAP) { g_pool[t] = p; g_pool_top = t + 1; }
-    pool_unlock();
-}
-static struct bw_slot *pool_pop(void) {
-    struct bw_slot *p = 0;
-    pool_lock();
-    if (g_pool_top) { p = g_pool[g_pool_top - 1]; g_pool_top--; }
-    pool_unlock();
-    return p;
-}
-static void daemon_wake(void) {
-    if (g_wake_up_process_p && g_daemon) g_wake_up_process_p(g_daemon);
-}
-
-/* Resolve (cpu, logical slot index w) -> chunk slot. Runs in hook / drain context.
- * Never allocates; spins only if the free pool is empty, waking the kthread. */
-static struct bw_slot *bw_slot_ptr(bw_u32_t cpu, bw_ulong_t w) {
-    bw_u32_t ci = (bw_u32_t)(w / BW_CHUNK_SLOTS) % BW_CHUNKS_PER_CPU;
-    bw_u32_t idx = cpu * BW_CHUNKS_PER_CPU + ci;
-    struct bw_slot *p = __atomic_load_n(&g_chunks[idx], __ATOMIC_ACQUIRE);
-    while (!p) {
-        p = pool_pop();
-        if (p) {
-            struct bw_slot *empty = 0;
-            if (__atomic_compare_exchange_n(&g_chunks[idx], &empty, p,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                return &p[w % BW_CHUNK_SLOTS];
-            }
-            pool_push(p);      /* another writer installed it first */
-        }
-        __atomic_add_fetch(&g_pool_wait, 1, __ATOMIC_RELAXED);
-        daemon_wake();
-        for (bw_u32_t i = 0; i < 2000; i++) asm volatile("yield" ::: "memory");
-        p = __atomic_load_n(&g_chunks[idx], __ATOMIC_ACQUIRE);
-    }
-    return &p[w % BW_CHUNK_SLOTS];
-}
-
-/* Recycle the chunk whose last slot was just drained by tail advanced to new_tail. */
-static void recycle_chunk(bw_u32_t cpu, bw_ulong_t new_tail) {
-    if (!new_tail || (new_tail % BW_CHUNK_SLOTS)) return;
-    bw_u32_t ci = (bw_u32_t)((new_tail - 1) / BW_CHUNK_SLOTS) % BW_CHUNKS_PER_CPU;
-    bw_u32_t idx = cpu * BW_CHUNKS_PER_CPU + ci;
-    struct bw_slot *p = __atomic_load_n(&g_chunks[idx], __ATOMIC_ACQUIRE);
-    if (p && __atomic_compare_exchange_n(&g_chunks[idx], &p, 0,
-                                         0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        for (bw_u32_t i = 0; i < BW_CHUNK_SLOTS; i++)
-            __atomic_store_n(&p[i].committed, 0, __ATOMIC_RELAXED);
-        pool_push(p);
-    }
 }
 
 void bw_ring_init(void) {
@@ -634,7 +522,7 @@ static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
 }
 
 static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
-    struct bw_slot *s = bw_slot_ptr(cpu, w);
+    struct bw_slot *s = &g_slots[cpu * g_per_cpu + (w & (g_per_cpu - 1))];
     bw_copy_evt(&s->ev, ev);
     __atomic_store_n(&s->committed, ev->seq, __ATOMIC_RELEASE);
 }
