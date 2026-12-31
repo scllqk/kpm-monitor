@@ -235,6 +235,18 @@ static void *resolve_sys(const char *name) {
             p = (void *)kallsyms_lookup_name("__arm64_sys_arm64_personality");
             if (p) { compat_arm64++; return p; }
         }
+        /* v7.0.4: arm64 sys_call_table[71] 指向 __arm64_sys_sendfile64（通用
+         * __arm64_sys_sendfile 不在表里），钩错的包装永不触发。优先真实入口。 */
+        const char *sn = "sys_sendfile";
+        eq = 1;
+        for (int i = 0;; i++) {
+            if (sn[i] != name[i]) { eq = 0; break; }
+            if (!sn[i]) break;
+        }
+        if (eq) {
+            p = (void *)kallsyms_lookup_name("__arm64_sys_sendfile64");
+            if (p) { compat_arm64++; return p; }
+        }
     }
     p = (void *)kallsyms_lookup_name(name);
     if (p) return p;
