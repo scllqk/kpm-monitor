@@ -162,6 +162,7 @@ if [ -n "$PROBE_VEC" ]; then
   for CMODE in sendfile copyrange splice mmap; do
     sh0 "dd if=/dev/zero of=/data/local/tmp/vec_full.bin bs=1000 count=100 2>/dev/null; \
          chmod 644 /data/local/tmp/vec_full.bin; \
+         touch /data/local/tmp/vec_copy.bin; chmod 666 /data/local/tmp/vec_copy.bin; \
          $KP kpm ctl0 kpm-monitor clear >/dev/null; \
          $KP kpm ctl0 kpm-monitor uid=10167 >/dev/null; \
          $KP kpm ctl0 kpm-monitor fullpath=vec_full >/dev/null; \

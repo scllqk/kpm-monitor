@@ -6,7 +6,7 @@ KernelPatch / APatch 内核态 **App syscall 只读监视器**，面向壳反调
 
 ## 能力（v6.0.16）
 
-- **30 个可用 syscall hook**（31 条含本内核不存在的 `openat2` 自动 optional 跳过；含 `mincore` / `pidfd_send_signal`），默认全静默；
+- **70 条 syscall hook 可解析**（真机 `found=70 miss=0 installed=70`，含 18 个 32 位 compat 包装；已删除本内核无符号的 `openat2`/`kcmp` 钩子与事件类型），默认全静默；
   4.19 `__arm64_sys_*(const struct pt_regs *)` 按真实 1 参签名挂钩，4.4 `sys_*` 直参；
 - **per-CPU 无锁 ring**：总预算固定 8192 条（按 `nr_cpu_ids` 动态 `vzalloc`，无 vzalloc 时静态兜底）；
   原子预留 + 每槽 `committed` 两段发布；满载 **drop-new**（写者永不推进 tail），无全局自旋锁；
@@ -44,7 +44,7 @@ KernelPatch / APatch 内核态 **App syscall 只读监视器**，面向壳反调
 | 内核 | 状态 | 说明 |
 | --- | --- | --- |
 | 4.19 | 完整支持 | Mystic 4.19.325（OnePlus 8T，`CONFIG_NR_CPUS=8`）实测基线 |
-| 4.4 | 支持 | 4.4.302（Xiaomi MI 6）：`sys_*` 直参、`probe_kernel_read` 兜底、`sys_kcmp` 走 `hook_syscalln(272)`；无 `statx`/`mincore`/`pidfd_send_signal`/`openat2`（自动跳过） |
+| 4.4 | 暂不维护 | 当前以 OnePlus 8T / 4.19.325 为准；4.4 分支（`fp_nr` + `hook_syscalln`）暂不维护 |
 
 ## 构建
 
@@ -106,7 +106,7 @@ python3 tools/kpmmon.py dump --serial <SERIAL> --meta
 | --- | --- |
 | 1–24 | 路径、生命周期、socket、clone、ptrace、kill 家族、exit、read/connect/getdents/statx 等 |
 | 25–36 | MAPS_SAMPLE / READ_SAMPLE / PROC_READ / DIRENT / PTRACE_RET / PATH_RET / CLONE_THREAD / SIGACTION / SIGALTSTACK / SCHEDAFF / PREAD / PREAD_SAMPLE |
-| 37–39 | PRCTL / PERSONALITY / KCMP |
+| 37–38 | PRCTL / PERSONALITY |
 | 40 | CALLER（tag/pc/lr/path） |
 | 41 | STACK（tag/pid/pc/lr + ≤7 帧 FP 链） |
 | 42 | CLONE_RET（子 pid/父 pid/flags） |
@@ -143,13 +143,12 @@ v6.0.16 真机 dump 实测：`AF_INET(BTF) 127.0.0.1:9`、`SOCK_STREAM|SOCK_CLOE
 
 ## 版本
 
-当前 **v7.10.0**（2026-12-31）：65536 槽/CPU 连续大环（8T 8CPU ~68MB）、hook 零锁零自旋、用户态 dump；真机 `panic_on_oops=1` 下洪泛 1,000,000 事件 `drops=0` 无重启，卸载 rc=0。内核模块不再起 kthread（v7.0.0 的 chunk 池 + kthread 方案在本 KP 构建上实测硬重启，详见 CHANGELOG）。v7.0.2 加 10 个反调试 syscall 钩子（mprotect/mmap/ioctl/fcntl/bind/getsockopt/accept4/sigprocmask/wait4/process_vm_readv，40/40 钩子真机解析成功）与可选 `ctl0 fdpath=1`（fget+d_path 反查 fd 路径，真机 298 次命中、0 miss，能把模块加载前打开的 fd 解出真实路径）；79,864 事件 `drops=0`，无重启。v7.0.3 加 `ctl0 full=1` 全量内容流（事件 55 `READ_FULL`，每 fd 256KB、64B/块），192KB 文件重组 sha256 与原文件一致。v7.0.4 补 11 个数据面/向量 IO 钩子（sendmsg/recvfrom/recvmsg/readv/preadv/preadv2/sendfile/splice/copy_file_range/getsockname/getpeername，事件 56–66，共 51 钩子真机全解析），并修 `sys_sendfile` 需钩 `__arm64_sys_sendfile64` 的入口问题。v7.0.5 给 `full=1` 加 `fullpath=`/`fullpid=`/`fullcap=` 运行时过滤、改为独占内容模式（不再与旧采样重复发事件），`clear` 重置全量流状态。v7.0.6 补宿主 `--read` 路径关联/sha256/GAP/截断标记与 `--profile` 流统计、路径哈希流归属、`d_path` 结果缓存、`tools/device_regression.sh` 回归脚本与 `tools/bench_syscall.c` 开销基线（read8 189.9→262.0 ns/op）。v7.0.7 补 32 位 AArch32 compat 钩子（13 个，`ctl0 compat=0|1`，真机 64/64 钩子安装）、SP-scan 栈兜底强化（2KB、ARM32/Thumb 地址、compat pt_regs 取参）、`kpmmon.py` 自动 su 与 `watch` 持续拉取。v7.0.8 加 `FULL_META`(67) 流路径事件、满 cap 立即发截断标记、aarch32_pread64（offset 取 r4:r5）、status `fmeta/drop_cpu`，回归脚本覆盖 full cap。v7.0.9 加 32 位事件打标（type bit15，宿主 `[32b]`）、compat `open`/`getdents`、`ctl0 extra=0|1` 解钩/重挂 EXTRA 类钩子、`watch --filter` 与 seq 断档告警。v7.10.0 补向量读全量内容流（readv/preadv/preadv2 + compat）、FULL_META 完整路径与 gen 校验、execveat 与 process_vm_writev（事件 68）、extra 并发保护，回归脚本覆盖 32 位/extra/向量读/pvmw。v6.0.16 历史验收：8T/Mystic 4.19 真机全功能测试 81/81 PASS（加载/卸载、事件覆盖、
+当前 **v7.11.0**（2026-12-31）：65536 槽/CPU 连续大环（8T 8CPU ~68MB）、hook 零锁零自旋、用户态 dump；真机 `panic_on_oops=1` 下洪泛 1,000,000 事件 `drops=0` 无重启，卸载 rc=0。内核模块不再起 kthread（v7.0.0 的 chunk 池 + kthread 方案在本 KP 构建上实测硬重启，详见 CHANGELOG）。v7.0.2 加 10 个反调试 syscall 钩子（mprotect/mmap/ioctl/fcntl/bind/getsockopt/accept4/sigprocmask/wait4/process_vm_readv，40/40 钩子真机解析成功）与可选 `ctl0 fdpath=1`（fget+d_path 反查 fd 路径，真机 298 次命中、0 miss，能把模块加载前打开的 fd 解出真实路径）；79,864 事件 `drops=0`，无重启。v7.0.3 加 `ctl0 full=1` 全量内容流（事件 55 `READ_FULL`，每 fd 256KB、64B/块），192KB 文件重组 sha256 与原文件一致。v7.0.4 补 11 个数据面/向量 IO 钩子（sendmsg/recvfrom/recvmsg/readv/preadv/preadv2/sendfile/splice/copy_file_range/getsockname/getpeername，事件 56–66，共 51 钩子真机全解析），并修 `sys_sendfile` 需钩 `__arm64_sys_sendfile64` 的入口问题。v7.0.5 给 `full=1` 加 `fullpath=`/`fullpid=`/`fullcap=` 运行时过滤、改为独占内容模式（不再与旧采样重复发事件），`clear` 重置全量流状态。v7.0.6 补宿主 `--read` 路径关联/sha256/GAP/截断标记与 `--profile` 流统计、路径哈希流归属、`d_path` 结果缓存、`tools/device_regression.sh` 回归脚本与 `tools/bench_syscall.c` 开销基线（read8 189.9→262.0 ns/op）。v7.0.7 补 32 位 AArch32 compat 钩子（13 个，`ctl0 compat=0|1`，真机 64/64 钩子安装）、SP-scan 栈兜底强化（2KB、ARM32/Thumb 地址、compat pt_regs 取参）、`kpmmon.py` 自动 su 与 `watch` 持续拉取。v7.0.8 加 `FULL_META`(67) 流路径事件、满 cap 立即发截断标记、aarch32_pread64（offset 取 r4:r5）、status `fmeta/drop_cpu`，回归脚本覆盖 full cap。v7.0.9 加 32 位事件打标（type bit15，宿主 `[32b]`）、compat `open`/`getdents`、`ctl0 extra=0|1` 解钩/重挂 EXTRA 类钩子、`watch --filter` 与 seq 断档告警。v7.10.0 补向量读全量内容流（readv/preadv/preadv2 + compat）、FULL_META 完整路径与 gen 校验、execveat 与 process_vm_writev（事件 68）、extra 并发保护。v7.11.0 删除无符号 openat2/kcmp；栈回溯 STACK(41) 7 帧 + STACK_EXT(69) 续 10 帧、宿主机合并 17 帧、FP<7 即 SP-scan 合并、`--maps` 自动按可执行映射过滤帧；sendfile/splice/copy_file_range/mmap 发 CONTENT_RANGE(70)，宿主 `dump/watch` 自动 dd 抓取并按合成 FULL_META+READ_FULL 流附回（`--no-fetch` 可关）；环 75% 高水位只留 CORE/PROC；seq u32 回绕宿主检测。v6.0.16 历史验收：8T/Mystic 4.19 真机全功能测试 81/81 PASS（加载/卸载、事件覆盖、
 过滤/stage、peek/dump、freeze、单核/多核洪泛 drop-new 与 seq 严格排序、真实 App STACK 7 帧、
 解码器与 kpmmon.py）。修掉 v6.0.5–6.0.14 的加载 usercopy 参数序、卸载 NULL 解引用、
 prctl cap 位置、drops 计数、personality 符号、drain seq 倒序问题；v6.0.16 过滤 bionic
-PR_SET_VMA 噪声（2048 槽/CPU + 90% 高水位 + 关键事件优先准入）。已知取舍：热点 CPU 持续洪水会 drop-new；
-本内核 `kcmp` 因 CONFIG_CHECKPOINT_RESTORE=n 返回 ENOSYS（hook 可触发但无实际语义）；
-32 位 compat 进程按设计不在捕获面（已定案接受）。
+PR_SET_VMA 噪声（2048 槽/CPU + 90% 高水位 + 关键事件优先准入）。已知取舍：热点 CPU 持续洪水会 drop-new；v7.11.0 起环 >=75% 时只放 CORE/PROC（采样类 prio_drop）；采样类硬上限保留作防洪；seq u32 宿主单文件回绕检测。
+32 位 compat 已覆盖（18 个专用包装 + type bit15 打标）。
 历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
@@ -161,7 +160,7 @@ src/ring.c              per-CPU 无锁 ring、dedup、双账本、cap、freeze
 src/filter.c            零锁动态入口过滤
 src/include/            watch.h / bw_ring.h / bw_filter.h
 tools/                  kpmmon_show.py / btf.py / kpmmon.py / test_kpmmon.py / fixtures/
-tests/syscall_probe.c   静态 aarch64 syscall 触发探针（覆盖 prctl/personality/ptrace/mincore/kcmp/pidfd/sigqueue/tkill/tgkill/statx/sendto）
+tests/syscall_probe.c   静态 aarch64 syscall 触发探针（覆盖 prctl/personality/ptrace/mincore/pidfd/sigqueue/tkill/tgkill/statx/sendto）
 tests/test_btf.py      宿主侧 BTF 解析 / kernelrelease 门禁 / profile 单元测试
 KernelPatch/            编译所需头文件快照（不要修改）
 .github/workflows/      build-kpm.yml

@@ -106,7 +106,6 @@ def main():
     lines = dmesg_kpmmon(200)
     init_line = [l for l in lines.splitlines() if f"v{VER} init" in l]
     sum_line = [l for l in lines.splitlines() if "resolve summary" in l]
-    opt_line = [l for l in lines.splitlines() if "skip optional sys_openat2" in l]
     check("T1.1 load rc=0", rc == 0, f"rc={rc} err={err.strip()[:80]}")
     check("T1.2 ABI init line",
           bool(init_line) and f"v{VER} init uid=1 pid=1 c2u=1(arch) sfu=1 nf=1 regs=1 comm=1920 arm64sys=2 cpus=8 per_cpu=2048 cntfrq=19200000" in init_line[-1],
@@ -271,7 +270,6 @@ def main():
         "personality": ("PERSON", 38),
         "ptrace": ("PTRACE", 8),
         "mincore": ("MINCORE", 43),
-        "kcmp": ("KCMP", 39),
         "pidfd": ("PIDFD_SIGNAL", 44),
         "sigqueue": ("SIGQUEUE", 13),
         "tgsigqueue": ("TGSIGQUEUE", 14),
@@ -286,9 +284,6 @@ def main():
         hits = [e for e in evp if e.typ == typ]
         cond = len(hits) > 0
         detail = f"out={out.strip()[:60]!r} rc={rc} types={names(evp)}"
-        if cmd == "kcmp" and "errno=38" in out:
-            cond = True
-            detail = "kernel CONFIG_CHECKPOINT_RESTORE=n -> ENOSYS (hook fires) " + detail
         check(f"T5D {cmd} -> {nm}", cond, detail)
 
     # ---------------- T6 path whitelist ----------------
@@ -337,7 +332,7 @@ def main():
     # ---------------- T10 stage masks ----------------
     ctl("fltclear"); ctl("uid=10167")
     proc_extra = {"SOCKET", "CONNECT", "SENDTO", "CLOSE", "GETDENTS", "PTRACE", "CLONE", "CLONE_RET",
-                  "CLONE_THREAD", "PTRACE_RET", "SIGACTION", "SIGALTSTACK", "SCHEDAFF", "PRCTL", "PERSON", "KCMP"}
+                  "CLONE_THREAD", "PTRACE_RET", "SIGACTION", "SIGALTSTACK", "SCHEDAFF", "PRCTL", "PERSON"}
     ctl("stage=1"); ctl("clear"); run_target("cat /proc/self/maps >/dev/null 2>&1"); time.sleep(0.3)
     _p, _ = dump_disk("T10_stage1.bin"); ev10a, _ = events_of(_p); na = set(T.get(e.typ, "?") for e in ev10a)
     check("T10.1 stage=1 core only", ("OPENAT" in na) and not (na & proc_extra), f"n={len(ev10a)} types={sorted(na)}")

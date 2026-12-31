@@ -177,6 +177,17 @@ def fetch_content_ranges(path_out, a, cap=131072, max_ranges=16):
             break
     if not ranges:
         return 0
+    # 同一 (pid,path) 的连续 offset 范围合并（如 splice 分块循环），一次 dd 取整段
+    merged = []
+    for r in ranges:
+        ts, uid, pid, fd, op, off, ln, pth, comm = r
+        if (merged and merged[-1][2] == pid and merged[-1][7] == pth and
+                off == merged[-1][5] + merged[-1][6] and merged[-1][6] + ln <= cap):
+            m0 = merged[-1]
+            merged[-1] = (m0[0], m0[1], m0[2], m0[3], m0[4], m0[5], m0[6] + ln, m0[7], m0[8])
+        else:
+            merged.append(r)
+    ranges = merged[:max_ranges]
     seq_ctr = 0
     fetched = 0
     total = 0
