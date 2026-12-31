@@ -99,7 +99,7 @@ if [ -n "$PROBE32" ]; then
     || die "p32 dump failed"
   PBIN=$(ls -t "$OUTDIR"/p32_*.bin 2>/dev/null | head -1)
   POUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$PBIN" all 2>/dev/null || true)
-  echo "$POUT" | grep -q 'p2_probe32' || die "probe32 events missing"
+  echo "$POUT" | grep -q 'kpm_probe32' || die "probe32 events missing"
   echo "$POUT" | grep -q '\[32b\]' || die "compat tag [32b] missing"
   echo "$POUT" | grep -q 'PREAD' || die "aarch32 pread64 event missing"
   echo "$POUT" | grep -q 'GETDENTS' || die "compat getdents event missing"
@@ -117,7 +117,7 @@ if [ -n "$PROBE32" ]; then
     || die "extra0 dump failed"
   OBIN=$(ls -t "$OUTDIR"/off_*.bin 2>/dev/null | head -1)
   OOUT=$("$PY" "$ROOT/tools/kpmmon_show.py" "$OBIN" all 2>/dev/null || true)
-  echo "$OOUT" | grep -q 'p2_probe32' || die "extra0 probe32 events missing"
+  echo "$OOUT" | grep -q 'kpm_probe32' || die "extra0 probe32 events missing"
   echo "$OOUT" | grep -qE 'MPROTECT|MMAP' && die "extra=0 still emitted EXTRA events"
   sh0 "$KP kpm ctl0 kpm-monitor extra=1 >/dev/null; \
        $KP kpm ctl0 kpm-monitor clear >/dev/null; \

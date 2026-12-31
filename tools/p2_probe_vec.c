@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <sys/uio.h>
 #include <sys/syscall.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -30,7 +31,7 @@ int main(int argc, char **argv) {
         ssize_t r;
         if (mode == 0) r = readv(fd, iov, 2);
         else if (mode == 1) r = preadv(fd, iov, 2, (off_t)total);
-        else r = preadv2(fd, iov, 2, (off_t)total, 0);
+        else r = syscall(286, fd, iov, 2, (long)total, (long)0, (long)0);  /* 6 参: pos_l,pos_h,flags */
         if (r <= 0) break;
         total += r;
         if (r < (ssize_t)(sizeof b1 + sizeof b2)) {

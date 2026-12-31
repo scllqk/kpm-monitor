@@ -1924,21 +1924,25 @@ static void on_readv(hook_fargs3_t *a, void *ud) {
 }
 static void on_preadv(hook_fargs4_t *a, void *ud) {
     (void)ud;
-    ulong_t v[4] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), sysarg(a, 3) };
+    /* v7.10.0: 内核 4.19 sys_preadv 是 5 参 (fd,vec,vlen,pos_l,pos_h)（pos_from_hilo） */
+    ulong_t pos = sysarg(a, 3) | (sysarg(a, 4) << 32);
+    ulong_t v[4] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), pos };
     emit_u64s(BW_PREADV, v, 4);
     a->local.data0 = sysarg(a, 1);
     a->local.data1 = (ulong_t)(u32_t)sysarg(a, 0);
     a->local.data2 = sysarg(a, 2);
-    a->local.data3 = sysarg(a, 3);              /* offset */
+    a->local.data3 = pos;
 }
 static void on_preadv2(hook_fargs5_t *a, void *ud) {
     (void)ud;
-    ulong_t v[5] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), sysarg(a, 3), sysarg(a, 4) };
+    /* sys_preadv2 是 6 参 (fd,vec,vlen,pos_l,pos_h,flags) */
+    ulong_t pos = sysarg(a, 3) | (sysarg(a, 4) << 32);
+    ulong_t v[5] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2), pos, sysarg(a, 5) };
     emit_u64s(BW_PREADV2, v, 5);
     a->local.data0 = sysarg(a, 1);
     a->local.data1 = (ulong_t)(u32_t)sysarg(a, 0);
     a->local.data2 = sysarg(a, 2);
-    a->local.data3 = sysarg(a, 3);
+    a->local.data3 = pos;
 }
 static void on_vec_after(hook_fargs4_t *a, void *ud) {
     (void)ud;
@@ -2143,8 +2147,8 @@ static struct hook_ent ents[] = {
     {"sys_recvfrom", 6, on_recvfrom, 0, 0, 0, 207, 0, 207, 1},
     {"sys_recvmsg", 3, on_recvmsg, 0, 0, 0, 212, 0, 212, 1},
     {"sys_readv", 3, on_readv, on_vec_after, 0, 0, 0, 0, 65, 1},
-    {"sys_preadv", 4, on_preadv, on_vec_after, 0, 0, 0, 0, 69, 1},
-    {"sys_preadv2", 5, on_preadv2, on_vec_after, 0, 0, 0, 0, 286, 1},
+    {"sys_preadv", 5, on_preadv, on_vec_after, 0, 0, 0, 0, 69, 1},
+    {"sys_preadv2", 6, on_preadv2, on_vec_after, 0, 0, 0, 0, 286, 1},
     {"sys_sendfile", 4, on_sendfile, 0, 0, 0, 71, 0, 71, 1},
     {"sys_splice", 6, on_splice, 0, 0, 0, 76, 0, 76, 1},
     {"sys_copy_file_range", 6, on_copy_file_range, 0, 0, 0, 285, 0, 285, 1},
@@ -2161,8 +2165,8 @@ static struct hook_ent ents[] = {
     {"__arm64_compat_sys_ioctl", 3, on_c_ioctl, 0, 0, 0, 0, 1, 29, 1},
     {"__arm64_compat_sys_getsockopt", 5, on_c_getsockopt, 0, 0, 0, 0, 1, 209, 1},
     {"__arm64_compat_sys_readv", 3, on_c_readv, on_c_vec_after, 0, 0, 0, 1, 65, 1},
-    {"__arm64_compat_sys_preadv", 4, on_c_preadv, on_c_vec_after, 0, 0, 0, 1, 69, 1},
-    {"__arm64_compat_sys_preadv2", 5, on_c_preadv2, on_c_vec_after, 0, 0, 0, 1, 286, 1},
+    {"__arm64_compat_sys_preadv", 5, on_c_preadv, on_c_vec_after, 0, 0, 0, 1, 69, 1},
+    {"__arm64_compat_sys_preadv2", 6, on_c_preadv2, on_c_vec_after, 0, 0, 0, 1, 286, 1},
     {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 0, 1, 270, 1},
     {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117, 1},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
