@@ -1310,7 +1310,7 @@ static void on_read_after(hook_fargs3_t *a, void *ud) {
      * 不再发旧的 PROC_READ/采样事件，避免同一份内容重复入库。 */
     if (__atomic_load_n(&full_on, __ATOMIC_RELAXED)) {
         if (fm)
-            full_capture(pid, fd, ph, fp, (const char *)a->local.data0, n);
+            full_capture(pid, fd, ph, pp, (const char *)a->local.data0, n);
         return;
     }
 
@@ -2002,7 +2002,7 @@ static struct hook_ent ents[] = {
     {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
     {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222},
-    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_pread_after, 0, 0, 0, 0, 1, 67},
+    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_pread_after, 0, 0, 0, 1, 67},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
