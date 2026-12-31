@@ -129,7 +129,7 @@ enum {
 #define BW_PREAD_SAMPLE_CAP 256   /* v5.1: pread 采样独立 cap，256 块=16KB，不挤爆 ring */
 /* v7.0.3 Phase 3b: 全量内容流（ctl0 full=1 开启）。每 fd 上限 256KB，每 read 最多 512B，
  * 全局 200k 块硬顶；64B 一块，事件 55 按 (pid,fd,off) 重组，不做 needle 过滤。 */
-#define BW_FULL_PER_READ 512
+#define BW_FULL_PER_READ 65536
 #define BW_FULL_CAP_BYTES 262144u
 #define BW_FULL_TABLE_N 128
 #define BW_FULL_GLOBAL_CAP 200000u
@@ -522,38 +522,50 @@ static void full_capture(u32_t pid, int fd, const char *ubuf, long n) {
     if (!slot) { rs_lock_r(h); return; }
     if (slot->pid == 0) { slot->pid = pid; slot->fd = fd; slot->off = 0; slot->bytes = 0; }
     if (slot->bytes >= BW_FULL_CAP_BYTES) { rs_lock_r(h); return; }
-    long take = n < BW_FULL_PER_READ ? n : BW_FULL_PER_READ;
-    ulong_t base = slot->off;
-    ulong_t used = slot->bytes;
-    rs_lock_r(h);
-    int blocks = (int)((take + 63) / 64);
-    for (int b = 0; b < blocks; b++) {
+    /* 全量捕获本次 read 的所有字节（直到 per-fd 上限）；每 256B 批量读一次用户 buffer，
+     * 再切成 64B 块发事件，避免每块一次 nofault 读。 */
+    long remaining = n;
+    if (remaining > (long)(BW_FULL_CAP_BYTES - used))
+        remaining = (long)(BW_FULL_CAP_BYTES - used);
+    if (remaining > (long)BW_FULL_PER_READ)
+        remaining = (long)BW_FULL_PER_READ;
+    int blocks = 0;
+    for (long off_in = 0; off_in < remaining; off_in += 256) {
         if (used >= BW_FULL_CAP_BYTES) break;
         if (__atomic_load_n(&dbg_readfull, __ATOMIC_RELAXED) >= BW_FULL_GLOBAL_CAP) {
             __atomic_add_fetch(&dbg_readfull_cap, 1, __ATOMIC_RELAXED);
             break;
         }
-        int blen = (int)(take - b * 64);
-        if (blen > 64) blen = 64;
-        if (used + (ulong_t)blen > BW_FULL_CAP_BYTES)
-            blen = (int)(BW_FULL_CAP_BYTES - used);
-        char s[PAYLOAD];
-        for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
-        if (user_read_p(s + 24, ubuf + b * 64, (unsigned long)blen) != 0) break;
-        *(int *)&s[0] = fd;
-        *(int *)&s[4] = blen;
-        *(ulong_t *)&s[8] = base + (ulong_t)b * 64;
-        *(u32_t *)&s[16] = (u32_t)b;
-        *(u32_t *)&s[20] = 0;
-        emit(BW_READ_FULL, s, PAYLOAD);
-        __atomic_add_fetch(&dbg_readfull, 1, __ATOMIC_RELAXED);
-        used += (ulong_t)blen;
+        int chunk = (int)(remaining - off_in);
+        if (chunk > 256) chunk = 256;
+        if ((ulong_t)chunk > BW_FULL_CAP_BYTES - used)
+            chunk = (int)(BW_FULL_CAP_BYTES - used);
+        char tmp[256];
+        if (user_read_p(tmp, ubuf + off_in, (unsigned long)chunk) != 0) break;
+        for (int bo = 0; bo < chunk; bo += 64) {
+            int blen = chunk - bo;
+            if (blen > 64) blen = 64;
+            char s[PAYLOAD];
+            for (int i = 0; i < PAYLOAD; i++) s[i] = 0;
+            for (int k = 0; k < blen; k++) s[24 + k] = tmp[bo + k];
+            *(int *)&s[0] = fd;
+            *(int *)&s[4] = blen;
+            *(ulong_t *)&s[8] = base + (ulong_t)(off_in + bo);
+            *(u32_t *)&s[16] = (u32_t)blocks;
+            *(u32_t *)&s[20] = 0;
+            emit(BW_READ_FULL, s, PAYLOAD);
+            __atomic_add_fetch(&dbg_readfull, 1, __ATOMIC_RELAXED);
+            used += (ulong_t)blen;
+            blocks++;
+        }
     }
+    ulong_t taken = used - (base ? 0 : 0);
+    (void)taken;
     rs_lock_a(h);
     for (int i = 0; i < 8; i++) {
         struct full_acc *e = &full_table[(h + i) & (BW_FULL_TABLE_N - 1)];
         if (e->pid == pid && e->fd == fd) {
-            e->off = base + (ulong_t)take;
+            e->off = base + (used - e->bytes);
             e->bytes = used;
             break;
         }
