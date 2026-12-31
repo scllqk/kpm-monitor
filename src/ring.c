@@ -492,7 +492,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
             if (len == 0) {
                 lim = 0;
                 while (lim < BW_PAYLOAD - 1 && data[lim]) lim++;
-            } else lim = len > BW_PAYLOAD - 1 ? BW_PAYLOAD - 1 : len;
+            } else lim = len > BW_PAYLOAD ? BW_PAYLOAD : len;   /* binary 载荷可用满 88B（v7.0.3 修 64B 块末字节丢失） */
             for (int i = 0; i < lim; i++) ev.data[i] = data[i];
         }
         bw_hook_fill_comm(&ev);
