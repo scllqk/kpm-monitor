@@ -535,6 +535,16 @@ static int rs_sample(u32_t pid, int fd, const void *ubuf, int len,
 static inline void emit(u16_t type, const char *data, int len);
 /* v7.0.4 Phase 3b: 全量内容流（只在 after hook 调，buf 已是读到的真实内容）。
  * 不睡眠、只 nofault 读用户 buffer，每块 64B 发 BW_READ_FULL，按 fd 累计偏移。 */
+static void full_table_clear(void) {
+    for (unsigned int i = 0; i < BW_FULL_TABLE_N; i++) {
+        unsigned int h = (unsigned int)i & (BW_STRIPES - 1);
+        rs_lock_a(h);
+        full_table[i].pid = 0; full_table[i].fd = 0;
+        full_table[i].off = 0; full_table[i].bytes = 0;
+        full_table[i].gen = 0; full_table[i].path[0] = 0;
+        rs_lock_r(h);
+    }
+}
 static unsigned int full_active_fds(void) {
     unsigned int c = 0;
     for (unsigned int i = 0; i < BW_FULL_TABLE_N; i++)
@@ -1857,6 +1867,9 @@ static void ring_clear(void) {
     }
     fd_table_clear();
     rs_table_clear();
+    full_table_clear();
+    __atomic_store_n(&dbg_readfull, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&dbg_readfull_cap, 0, __ATOMIC_RELAXED);
 }
 
 static int arg_eq(const char *a, const char *prefix, int plen) {
