@@ -134,6 +134,10 @@ static bw_u32_t cur_cpu(void) {
     return (key - 1u) % (g_nr_cpus ? g_nr_cpus : 1u);
 }
 
+static void daemon_wake(void) {
+    if (g_wake_up_process_p && g_daemon) g_wake_up_process_p(g_daemon);
+}
+
 static void *resolve_vzalloc(void) {
     void *p = (void *)kallsyms_lookup_name("vzalloc");
     if (!p) p = (void *)kallsyms_lookup_name("vzalloc_noprof");
@@ -513,12 +517,6 @@ static bw_ulong_t bw_reserve_seq(struct bw_ring_hdr *h, bw_u32_t *seq_out) {
     daif_restore(f);
     *seq_out = seq;
     return w;
-}
-
-static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
-    struct bw_slot *s = &g_slots[cpu * g_per_cpu + (w & (g_per_cpu - 1))];
-    bw_copy_evt(&s->ev, ev);
-    __atomic_store_n(&s->committed, ev->seq, __ATOMIC_RELEASE);
 }
 
 static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
