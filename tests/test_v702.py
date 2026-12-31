@@ -75,7 +75,7 @@ class TestV702(unittest.TestCase):
             os.unlink(path)
         self.assertIn("MPROTECT", out)
         self.assertIn("PROCVMREAD", out)
-        self.assertIn("events=10", out)
+        self.assertIn(f"events={len(EVENTS)}", out)
 
 
 class TestReadFull(unittest.TestCase):
