@@ -70,7 +70,10 @@ T = {1:"OPENAT", 2:"READLINK", 3:"FACCESS", 4:"FSTAT", 5:"EXECVE",
      41:"STACK", 42:"CLONE_RET", 43:"MINCORE", 44:"PIDFD_SIGNAL",
      45:"MPROTECT", 46:"MMAP", 47:"IOCTL", 48:"FCNTL", 49:"BIND",
      50:"GETSOCKOPT", 51:"ACCEPT4", 52:"SIGPROCMASK", 53:"WAIT4", 54:"PROCVMREAD",
-     55:"READ_FULL"}
+     55:"READ_FULL",
+     56:"SENDMSG", 57:"RECVFROM", 58:"RECVMSG", 59:"READV", 60:"PREADV",
+     61:"PREADV2", 62:"SENDFILE", 63:"SPLICE", 64:"COPY_FILE_RANGE",
+     65:"GETSOCKNAME", 66:"GETPEERNAME"}
 SIG = {6:"ABRT", 9:"KILL", 11:"SEGV", 15:"TERM", 19:"STOP", 7:"BUS", 4:"ILL", 8:"FPE"}
 SIGTYPES = {9,10,11,12,13,14,18,44}
 SIG_PC_TYPES = {9,10,11,13,14}
@@ -153,6 +156,39 @@ def decode_value(typ, d):
     if typ == 44:  # PIDFD_SIGNAL(v6.0): pidfd(4)@0|sig(4)@4|flags(4)@8
         pidfd, sig, flags = struct.unpack_from("<iii", d)
         return f"pidfd={pidfd} sig={sig}({SIG.get(sig,'?')}) flags=0x{flags:x}"
+    if typ == 56:  # SENDMSG(v7.0.4): fd, msg*, flags
+        fd, msg, fl = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} msg=0x{msg:x} flags=0x{fl:x}"
+    if typ == 57:  # RECVFROM(v7.0.4): fd, buf, len, flags, addr*, addrlen*
+        fd, buf, ln, fl, addr, alen = struct.unpack_from("<QQQQQQ", d)
+        return f"fd={fd} buf=0x{buf:x} len={ln} flags=0x{fl:x} addr=0x{addr:x} addrlen=0x{alen:x}"
+    if typ == 58:  # RECVMSG(v7.0.4): fd, msg*, flags
+        fd, msg, fl = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} msg=0x{msg:x} flags=0x{fl:x}"
+    if typ == 59:  # READV(v7.0.4): fd, iov*, iovcnt
+        fd, iov, cnt = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} iov=0x{iov:x} iovcnt={cnt}"
+    if typ == 60:  # PREADV(v7.0.4): fd, iov*, iovcnt, pos
+        fd, iov, cnt, pos = struct.unpack_from("<QQQQ", d)
+        return f"fd={fd} iov=0x{iov:x} iovcnt={cnt} off={pos}"
+    if typ == 61:  # PREADV2(v7.0.4): fd, iov*, iovcnt, pos, flags
+        fd, iov, cnt, pos, fl = struct.unpack_from("<QQQQQ", d)
+        return f"fd={fd} iov=0x{iov:x} iovcnt={cnt} off={pos} flags=0x{fl:x}"
+    if typ == 62:  # SENDFILE(v7.0.4): out_fd, in_fd, offset*, count
+        outfd, infd, offp, cnt = struct.unpack_from("<QQQQ", d)
+        return f"out_fd={outfd} in_fd={infd} offset=0x{offp:x} count={cnt}"
+    if typ == 63:  # SPLICE(v7.0.4): fd_in, off_in*, fd_out, off_out*, len, flags
+        fi, oi, fo, oo, ln, fl = struct.unpack_from("<QQQQQQ", d)
+        return f"fd_in={fi} off_in=0x{oi:x} fd_out={fo} off_out=0x{oo:x} len={ln} flags=0x{fl:x}"
+    if typ == 64:  # COPY_FILE_RANGE(v7.0.4): fd_in, off_in*, fd_out, off_out*, len, flags
+        fi, oi, fo, oo, ln, fl = struct.unpack_from("<QQQQQQ", d)
+        return f"fd_in={fi} off_in=0x{oi:x} fd_out={fo} off_out=0x{oo:x} len={ln} flags=0x{fl:x}"
+    if typ == 65:  # GETSOCKNAME(v7.0.4): fd, addr*, addrlen*
+        fd, addr, alen = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} addr=0x{addr:x} addrlen=0x{alen:x}"
+    if typ == 66:  # GETPEERNAME(v7.0.4): fd, addr*, addrlen*
+        fd, addr, alen = struct.unpack_from("<QQQ", d)
+        return f"fd={fd} addr=0x{addr:x} addrlen=0x{alen:x}"
     if typ == 55:  # READ_FULL(v7.0.3): fd(4)|len(4)|off(u64)@8|chunk(4)@16|flags(4)@20|data[64]@24
         fd, ln = struct.unpack_from("<ii", d)
         off = struct.unpack_from("<Q", d, 8)[0]
