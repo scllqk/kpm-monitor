@@ -148,26 +148,19 @@ static void *resolve_vzalloc(void) {
 /* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
  * /data/local/tmp (kernel_write returns -EACCES). Capture the kpatch process's
  * root cred in init (process context) and temporarily override it during writes.
- * Scan current->cred by struct cred signature instead of hardcoding an offset:
- *   usage(u32)@0 >= 1, uid@4==0, euid@20==0, security(ptr)@104 in kernel range.
+ * Use KP's exported `task_struct_offset.cred_offset` (int16_t at offset 10) —
+ * never scan task_struct memory (16KB blind scan caused a translation-fault Oops).
  */
-static const void *find_root_cred(void) {
+static const void *capture_kpatch_cred(void) {
+    void *tso = (void *)kallsyms_lookup_name("task_struct_offset");
+    if (!tso) return 0;
+    short off = *(const short *)((const char *)tso + 10);  /* cred_offset */
+    if (off <= 0 || off > 16384) return 0;
     bw_ulong_t task = (bw_ulong_t)get_current();
     if (!task) return 0;
-    for (bw_ulong_t off = 0; off < 16384; off += 8) {
-        bw_ulong_t q = 0;
-        __builtin_memcpy(&q, (const void *)(task + off), sizeof(q));
-        if (q < 0xffff000000000000UL) continue;
-        bw_u32_t usage = *(const bw_u32_t *)(q + 0);
-        bw_u32_t uid = *(const bw_u32_t *)(q + 4);
-        bw_u32_t euid = *(const bw_u32_t *)(q + 20);
-        bw_ulong_t sec = *(const bw_ulong_t *)(q + 104);
-        if (usage >= 1 && usage < 1000000 && uid == 0 && euid == 0 &&
-            sec >= 0xffff000000000000UL) {
-            return (const void *)q;
-        }
-    }
-    return 0;
+    const void *cred = *(const void * const *)((const char *)task + off);
+    if ((bw_ulong_t)cred < 0xffff000000000000UL) return 0;
+    return cred;
 }
 
 static void *chunk_zalloc(void) {
@@ -257,7 +250,7 @@ void bw_ring_init(void) {
     g_msleep_interruptible_p = (void *)kallsyms_lookup_name("msleep_interruptible");
     g_override_creds_p = (void *)kallsyms_lookup_name("override_creds");
     g_revert_creds_p = (void *)kallsyms_lookup_name("revert_creds");
-    g_writer_cred = find_root_cred();
+    g_writer_cred = capture_kpatch_cred();
 
     g_nr_cpus = nr;
     g_per_cpu = BW_CHUNK_SLOTS;
