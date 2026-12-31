@@ -9,6 +9,8 @@ kpm-monitor 版本历史。当前版本见 README。
 > 多核洪泛 drop-new、真实 App 启动 STACK 7 帧、解码器 9 种模式、kpmmon.py 全部子命令、
 > 卸载 rc=0 无 Oops）；另行 5 轮 4 核 pin 洪泛 seq 乱序 0 次。未配置任何开机自启。
 
+- 7.0.2（2026-12-31，**Phase 2 加面 + Phase 3a fd 反查**）：新增 10 个反调试相关 syscall 钩子（`mprotect` 226 / `mmap` 222 / `ioctl` 29 / `fcntl` 25 / `bind` 200 / `getsockopt` 209 / `accept4` 242 / `rt_sigprocmask` 135 / `wait4` 260 / `process_vm_readv` 270），事件类型 45–54，纯参数 u64 载荷（不读用户 buffer），归 `BW_STAGE_EXTRA`（`stage=7` 全开、`stage=1` 可降级），`kpmmon_show.py` 增加对应解码（MPROTECT 标 RWX、MMAP 解 prot/flags/fd/off 等）。Phase 3a：`ctl0 fdpath=1` 显式开启后，`on_read` 对 fd 表未登记的 fd（模块加载前打开/私有 fd）调用内核 `fget` + `d_path`（`struct file.f_path` 偏移 16）反查真实路径，默认关闭；status diag 增加 `fdpath=hit/miss`。CI `52890833484` 双 job 绿（40 个钩子全部解析）；新增 `tests/test_v702.py` 3 用例。真机待测（设备当时不在同一网段）。
+
 - 7.0.1（2026-12-31，**修死机重启 + 大容量连续 ring**）：v7.0.0 尝试的「弹性 chunk 池 + KPM 内核线程 drain 落盘」在本机 KP/KernelSU 4.19 上实测导致 6 次硬重启：① kthread `kernel_write` 受 SELinux `-EACCES`（`u:r:kernel:s0` 无 `/data/local/tmp` 写权限）；② 盲扫 `task_struct` 16KB 找 cred 触发 `Oops 96000005`（改用 KP `task_struct_offset.cred_offset=1904` + pin `cred->usage`）；③ 去除 chunk 池与 cred 后，单独 `ctl0 stream=1` 拉起 kthread 仍直接硬复位，无 Oops 输出——**KPM 内起内核线程是该 KP 构建的不稳定源**。按 KernelTrace `ring_try_push_irqoff`（无锁、无分配、满则 -ENOSPC）与 stackplz `perf_mmap`（消费端在用户态）的实例，v7.0.1 移除全部 kthread/cred/file-write 代码，改为 65536 槽/CPU 连续大环（8T 8CPU 68MB vzalloc）、hook 零锁零自旋、用户态 `kpmmon.py dump --su` 消费。CI `52887331040` 双 job 绿；真机 `panic_on_oops=1` 下 3 轮 4 核洪泛 + all-apps 累计 1,000,000 事件 `drops=0`、无重启，dump 268 事件 `--profile`/`--btf` 通过，卸载 rc=0 `seq=309 head=309 drops=0`。取舍：超过 65536 槽/CPU 物理窗口仍 drop-new 并计数；`ctl0 stream=` 保留为 no-op 兼容。
 
 - 6.0.16-host（2026-12-30，**Phase B：吸收 stackplz/KernelTrace 宿主侧优点 + 接入 Mystic-Kernel-BTF**）：

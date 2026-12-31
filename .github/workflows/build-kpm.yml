@@ -59,6 +59,7 @@ jobs:
         run: |
           python3 tools/test_kpmmon.py
           python3 -m unittest discover -s tests -p 'test_btf.py' -v
+          python3 -m unittest discover -s tests -p 'test_v702.py' -v
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
