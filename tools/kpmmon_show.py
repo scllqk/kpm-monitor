@@ -482,13 +482,14 @@ def read_events(path):
     for i in range(len(b) // esz):
         o = i * esz
         ts, uid, pid, rseq, rtyp, n = struct.unpack_from("<QIIIHH", b, o)
-        # v7.11.0: uint32 seq 回绕处理（单文件内倒退 >1G 视为回绕，+2^32）
-        if (prev_seq is not None and rseq < prev_seq and
-                (prev_seq - rseq) > 0x40000000 and rseq < 0x40000000 and
-                rseq < 0xF0000000):
+        # v7.11.0/v7.12.0: uint32 seq 回绕处理；宿主合成内容事件 comm=kpmfetch 不参与回绕
+        synthetic = b[o + 24:o + 40].startswith(b"kpmfetch")
+        if (not synthetic and prev_seq is not None and rseq < prev_seq and
+                (prev_seq - rseq) > 0x40000000 and rseq < 0x40000000):
             wrap_add += (1 << 32)
-        prev_seq = rseq
-        seq = rseq if rseq >= 0xF0000000 else rseq + wrap_add
+        if not synthetic:
+            prev_seq = rseq
+        seq = rseq if synthetic else rseq + wrap_add
         compat = 1 if (rtyp & 0x8000) else 0   # v7.0.9: type bit15 = 32 位 compat 任务
         typ = rtyp & 0x7FFF
         d = b[o+40:o+esz]
@@ -516,14 +517,14 @@ def load_events(paths):
     files = []
     for idx, p in enumerate(paths):
         evs, esz = read_events(p)
-        real = [e for e in evs if e.seq < 0xF0000000]
+        real = [e for e in evs if e.comm != "kpmfetch"]
         first_ts = real[0].ts if real else (evs[0].ts if evs else 0)
         files.append((first_ts or 0, idx, p, esz, evs))
     files.sort(key=lambda x: (x[0], x[1]))
     by_seq, dupes, strides, prev_last = {}, 0, [], None
     for _ts, _idx, p, esz, evs in files:
         strides.append((p, esz, len(evs)))
-        real = [e for e in evs if e.seq < 0xF0000000]
+        real = [e for e in evs if e.comm != "kpmfetch"]
         shift = 0
         if prev_last is not None and real:
             k = round((prev_last - real[0].seq) / float(1 << 32))
@@ -531,8 +532,8 @@ def load_events(paths):
                 shift = int(k) << 32
         out = []
         for e in evs:
-            out.append(e._replace(seq=e.seq + shift) if (shift and e.seq < 0xF0000000) else e)
-        reals = [e.seq for e in out if e.seq < 0xF0000000]
+            out.append(e._replace(seq=e.seq + shift) if (shift and e.comm != "kpmfetch") else e)
+        reals = [e.seq for e in out if e.comm != "kpmfetch"]
         if reals:
             prev_last = max(reals) if prev_last is None else max(prev_last, max(reals))
         for e in out:

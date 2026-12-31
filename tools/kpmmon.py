@@ -169,7 +169,7 @@ def fetch_content_ranges(path_out, a, cap=131072, max_ranges=16):
         fd, op = struct.unpack_from("<ii", d)
         off, ln = struct.unpack_from("<QQ", d, 8)
         pth = d[24:].rstrip(b"\0").decode(errors="replace")
-        comm = raw[o+24:o+40]
+        comm = b"kpmfetch"
         if not pth.startswith("/") or ln <= 0:
             continue
         ranges.append((ts, uid, pid, fd, op, off, ln, pth, comm))
