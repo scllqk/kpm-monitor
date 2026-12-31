@@ -1,0 +1,39 @@
+/* 32 位 (AArch32) syscall 探针：验证 compat 钩子覆盖
+ * NDK: armv7a-linux-androideabi30-clang -static -Os -s -o p2_probe32 tools/p2_probe32.c
+ * 设备: su 10167 /data/local/tmp/p2_probe32
+ */
+#define _GNU_SOURCE
+#include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <sys/syscall.h>
+#include <sys/ptrace.h>
+#include <stdio.h>
+#include <string.h>
+#include <errno.h>
+
+int main(void) {
+    int fd = open("/proc/self/status", O_RDONLY);
+    char buf[256];
+    if (fd >= 0) { ssize_t r = read(fd, buf, sizeof buf); (void)r; close(fd); }
+    int fd2 = open("/data/local/tmp/p2_32.txt", O_CREAT | O_RDWR, 0644);
+    if (fd2 >= 0) {
+        struct iovec iov[2] = {{buf, 64}, {buf + 64, 64}};
+        syscall(__NR_readv, fd2, iov, 2);
+        syscall(__NR_preadv, fd2, iov, 1, (long)0);
+        ioctl(fd2, 0x5401, 0);
+        fcntl(fd2, F_GETFL, 0);
+        close(fd2);
+    }
+    void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) mprotect(p, 4096, PROT_READ);
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (s >= 0) { getsockopt(s, SOL_SOCKET, SO_TYPE, &(int){0}, &(socklen_t){4}); close(s); }
+    kill(getpid(), 0);
+    ptrace(PTRACE_TRACEME, 0, 0, 0);
+    printf("probe32 done uid=%d\n", getuid());
+    return 0;
+}

@@ -12,11 +12,15 @@
   mark TAG                    ctl0 mark=TAG 打 lifecycle 标记
   stage MASK                  ctl0 stage=MASK 动态 hook 分级
   selftest                    ctl0 selftest
+  watch [--interval S] [--mode all] [--max N]
+                              持续增量排空 ring 并实时解码输出（Ctrl-C 停止）
   freeze 0|1                  ctl0 freeze_on_kill=0|1
   full 0|1                    ctl0 full=0|1 全量内容流开关（事件 55 READ_FULL）
   fullpath SUB                只采路径含 SUB 的 fd（空串清除过滤）
   fullpid PID                只采该 pid（0=全部）
   fullcap BYTES              每 fd 字节上限（1024..4194304，0=默认 256KB）
+  compat 0|1                  ctl0 compat=0|1 32 位 compat 钩子事件开关
+  su 自动检测: adb shell 非 root 时自动用 su -c（--no-su 关闭）
   decode <args...>            透传给同目录 kpmmon_show.py
   diff <before> <after>       比较两个 dump 的检测项与 KILL 是否消失
 
@@ -194,6 +198,36 @@ def cmd_selftest(a):
 def cmd_freeze(a):
     return cmd_simple_ctl(a, f"freeze_on_kill={a.value}")
 
+def cmd_compat(a):
+    return cmd_simple_ctl(a, f"compat={a.value}")
+
+def cmd_watch(a):
+    """持续增量排空 ring（dump 消费式）并实时调用 kpmmon_show.py 解码。"""
+    os.makedirs(a.output_dir, exist_ok=True)
+    remote = priv(a, f"touch {shlex.quote(DUMP_PATH)}; cat {shlex.quote(DUMP_PATH)}")
+    i = 0
+    try:
+        while True:
+            r = run_remote(remote, a.serial, a.adb, binary=True)
+            if r.returncode:
+                sys.stderr.buffer.write(r.stderr or b"")
+                return r.returncode
+            if r.stdout:
+                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+                path_out = os.path.join(a.output_dir, f"{a.prefix}_{stamp}.bin")
+                with open(path_out, "wb") as f:
+                    f.write(r.stdout)
+                print(f"# {path_out}  {len(r.stdout)} bytes  ({len(r.stdout) // 128} x128B)", flush=True)
+                subprocess.call([sys.executable, SHOW_PY, path_out, a.mode])
+                sys.stdout.flush()
+            i += 1
+            if a.max and i >= a.max:
+                break
+            time.sleep(a.interval)
+    except KeyboardInterrupt:
+        print("watch stopped")
+    return 0
+
 def cmd_full(a):
     return cmd_simple_ctl(a, f"full={a.value}")
 
@@ -218,6 +252,7 @@ def build_parser():
     p.add_argument("-s", "--serial", default=None, help="adb -s <serial>（可为 IP:port，不硬编码）")
     p.add_argument("--kpatch", default=DEFAULT_KPATCH, help="设备端 kpatch 路径")
     p.add_argument("--su", action="store_true", help="adb shell 非 root 时以 su -c 执行特权命令")
+    p.add_argument("--no-su", action="store_true", help="禁用 --su 自动检测（不切 su）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pa = sub.add_parser("arm", help="clear + uid=<uid> [+ mark] [+ shell_cmd]")
@@ -263,6 +298,18 @@ def build_parser():
     psl = sub.add_parser("selftest", help="ctl0 selftest")
     psl.set_defaults(func=cmd_selftest)
 
+    pc = sub.add_parser("compat", help="ctl0 compat=0|1 32 位 compat 钩子事件")
+    pc.add_argument("value", choices=("0", "1"))
+    pc.set_defaults(func=cmd_compat)
+
+    pw = sub.add_parser("watch", help="持续增量 dump + 实时解码")
+    pw.add_argument("--interval", type=float, default=1.0)
+    pw.add_argument("--mode", default="all")
+    pw.add_argument("--max", type=int, default=0, help="最多轮询次数（0=无限）")
+    pw.add_argument("--prefix", default="watch")
+    pw.add_argument("-o", "--output-dir", default=os.path.expanduser("~/Downloads/kpmmon_watch"))
+    pw.set_defaults(func=cmd_watch)
+
     pf = sub.add_parser("freeze", help="ctl0 freeze_on_kill=0|1")
     pf.add_argument("value", choices=("0", "1"))
     pf.set_defaults(func=cmd_freeze)
@@ -296,6 +343,13 @@ def main(argv=None):
     if argv and argv[0] == "decode":
         return subprocess.call([sys.executable, SHOW_PY] + argv[1:])
     a = build_parser().parse_args(argv)
+    # v7.0.7: adb shell 非 root 时自动启用 su -c（--no-su 关闭），避免 dump 静默 0 字节
+    if hasattr(a, "su") and not a.su and not getattr(a, "no_su", False):
+        r = run_remote("id -u", a.serial, a.adb)
+        if r.returncode == 0 and r.stdout.strip() != b"0":
+            r2 = run_remote("su -c id -u", a.serial, a.adb)
+            if r2.returncode == 0 and r2.stdout.strip() == b"0":
+                a.su = True
     return a.func(a)
 
 if __name__ == "__main__":

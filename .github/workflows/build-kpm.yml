@@ -38,9 +38,9 @@ jobs:
         run: |
           set -e
           strings -a kpm-monitor.kpm | grep -q "kpm-monitor"
-          strings -a kpm-monitor.kpm | grep -q "version=7.0.6"
-          strings -a kpm-monitor.kpm | grep -q "v7.0.6-init ts=cntvct cntfrq"
-          strings -a kpm-monitor.kpm | grep -q "v7.0.6-selftest"
+          strings -a kpm-monitor.kpm | grep -q "version=7.0.7"
+          strings -a kpm-monitor.kpm | grep -q "v7.0.7-init ts=cntvct cntfrq"
+          strings -a kpm-monitor.kpm | grep -q "v7.0.7-selftest"
           aarch64-none-elf-nm kpm-monitor.kpm | grep -q "kpm_initcall"
           aarch64-none-elf-nm kpm-monitor.kpm | grep -q "bbw_install"
           echo "--- undefined symbols (resolved by KP at load) ---"

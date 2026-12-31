@@ -180,6 +180,8 @@ static int bbw_strlen(const char *s) {
 }
 
 static volatile int full_on;   /* v7.0.4 Phase 3b 全量内容流开关（定义见 full_table 处） */
+static volatile int compat_on = 1;  /* v7.0.7: 32 位 compat 钩子事件开关（ctl0 compat=0|1） */
+static int compat_hooked = 0;       /* 已安装的 compat 钩子数 */
 static int full_match(u32_t pid, const char *path);   /* v7.0.5 前向声明 */
 static char full_path_sub[48]; /* v7.0.5 fullpath= 路径子串过滤（空=不过滤） */
 static volatile int full_sub_on; /* fullpath 子串是否生效（release/acquire 保护字符串读） */
@@ -968,11 +970,12 @@ static void fp_stack_emit(u16_t tag, ulong_t pc, ulong_t lr, ulong_t fp, ulong_t
         cur = next_fp;
     }
     int mode = 0;   /* 0 = FP chain */
-    if (n == 0 && sp >= 0x10000UL && sp < 0x800000000000UL) {
-        /* fallback: scan 512B of user stack in 64B nofault chunks for code-like return addresses */
+    if (n < 2 && sp >= 0x10000UL && sp < 0x800000000000UL) {
+        /* v7.0.7: FP 链缺失/只有 1 帧（-fomit-frame-pointer 常见）时 SP-scan 兜底：
+         * 扫 2KB 用户栈（32×64B nofault 块），补齐到最多 7 帧 */
         mode = 1;
         ulong_t words[64 / 8];
-        for (int blk = 0; blk < 8 && n < 7; blk++) {
+        for (int blk = 0; blk < 32 && n < 7; blk++) {
             if (user_read_p(words, (const void *)(sp + blk * 64), 64) != 0) break;
             for (int w = 0; w < 8 && n < 7; w++) {
                 ulong_t c = words[w];
@@ -1838,6 +1841,25 @@ static void on_getpeername(hook_fargs3_t *a, void *ud) {
     ulong_t v[3] = { sysarg(a, 0), sysarg(a, 1), sysarg(a, 2) };
     emit_u64s(BW_GETPEERNAME, v, 3);
 }
+/* v7.0.7 P2: 32 位 AArch32 compat 钩子（复用同类型事件/解码器）。
+ * arm64 的 compat 表大部分条目复用 native __arm64_sys_*，已由既有钩子覆盖；
+ * 这里补 AArch32 专用包装（openat/execve/fcntl/ioctl/getsockopt/readv/preadv/
+ * preadv2/ptrace/newfstatat/process_vm_readv/mmap2），符号缺失时 optional 跳过。 */
+#define COMPAT_GUARD(h, body) do { if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return; body; } while (0)
+static void on_c_openat(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_openat(a, ud)); }
+static void on_c_execve(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_execve(a, ud)); }
+static void on_c_fcntl(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_fcntl(a, ud)); }
+static void on_c_ioctl(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_ioctl(a, ud)); }
+static void on_c_getsockopt(hook_fargs5_t *a, void *ud) { COMPAT_GUARD(a, on_getsockopt(a, ud)); }
+static void on_c_readv(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_readv(a, ud)); }
+static void on_c_preadv(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_preadv(a, ud)); }
+static void on_c_preadv2(hook_fargs5_t *a, void *ud) { COMPAT_GUARD(a, on_preadv2(a, ud)); }
+static void on_c_procvmread(hook_fargs6_t *a, void *ud) { COMPAT_GUARD(a, on_procvmread(a, ud)); }
+static void on_c_ptrace(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_ptrace(a, ud)); }
+static void on_c_ptrace_after(hook_fargs4_t *a, void *ud) { if (__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) on_ptrace_after(a, ud); }
+static void on_c_fstatat(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_fstatat(a, ud)); }
+static void on_c_path_ret_after(hook_fargs4_t *a, void *ud) { if (__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) path_ret_after(a, ud); }
+static void on_c_mmap(hook_fargs6_t *a, void *ud) { COMPAT_GUARD(a, on_mmap(a, ud)); }
 static struct hook_ent ents[] = {
     {"sys_openat", 4, on_openat, on_openat_after, 0, 0, 0, 0, 56},
     {"sys_read", 3, on_read, on_read_after, 0, 0, 0, 0, 63},
@@ -1891,6 +1913,20 @@ static struct hook_ent ents[] = {
     {"sys_copy_file_range", 6, on_copy_file_range, 0, 0, 0, 285, 0, 285},
     {"sys_getsockname", 3, on_getsockname, 0, 0, 0, 204, 0, 204},
     {"sys_getpeername", 3, on_getpeername, 0, 0, 0, 205, 0, 205},
+    /* v7.0.7 P2: 32 位 compat 专用包装（optional，缺失则跳过） */
+    {"__arm64_compat_sys_openat", 4, on_c_openat, on_openat_after, 0, 0, 0, 1, 56},
+    {"__arm64_compat_sys_execve", 3, on_c_execve, 0, 0, 0, 1, 221},
+    {"__arm64_compat_sys_fcntl", 3, on_c_fcntl, 0, 0, 0, 1, 25},
+    {"__arm64_compat_sys_fcntl64", 3, on_c_fcntl, 0, 0, 0, 1, 25},
+    {"__arm64_compat_sys_ioctl", 3, on_c_ioctl, 0, 0, 0, 1, 29},
+    {"__arm64_compat_sys_getsockopt", 5, on_c_getsockopt, 0, 0, 0, 1, 209},
+    {"__arm64_compat_sys_readv", 3, on_c_readv, 0, 0, 0, 1, 65},
+    {"__arm64_compat_sys_preadv", 4, on_c_preadv, 0, 0, 0, 1, 69},
+    {"__arm64_compat_sys_preadv2", 5, on_c_preadv2, 0, 0, 0, 1, 286},
+    {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 1, 270},
+    {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117},
+    {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
+    {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 1, 222},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -1955,6 +1991,11 @@ void bbw_ctl(const char *args, char *out, int outlen) {
             pr_info("[KPMMON] full=%d (full content stream type 55, path='%s' pid=%u cap=%u)",
                     on, full_path_sub, __atomic_load_n(&full_pid, __ATOMIC_RELAXED),
                     __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED));
+        } else if (arg_eq(args, "compat=", 7)) {
+            const char *v = args + 7;
+            int on = (v[0] == '1');
+            __atomic_store_n(&compat_on, on, __ATOMIC_RELEASE);
+            pr_info("[KPMMON] compat=%d (32-bit compat hooks, installed=%d)", on, compat_hooked);
         } else if (arg_eq(args, "fullpath=", 9)) {
             const char *v = args + 9;
             int k = 0;
@@ -2000,7 +2041,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.0.6-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.0.7-selftest", 0);
         } else {
             goto do_status;
         }
@@ -2013,7 +2054,7 @@ do_status:
                 comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
                 bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
                 bw_frozen(), bw_stop_reason(), bw_stream_on(), bw_stream_bytes());
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu readfull=%lu/%lu fullcfg=%d/%u/%u/%s ffds=%u",
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu readfull=%lu/%lu fullcfg=%d/%u/%u/%s ffds=%u compat=%d/%d",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
                 bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
@@ -2030,7 +2071,7 @@ do_status:
                 __atomic_load_n(&full_pid, __ATOMIC_RELAXED),
                 __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED),
                 full_path_sub,
-                full_active_fds());
+                full_active_fds(), __atomic_load_n(&compat_on, __ATOMIC_RELAXED), compat_hooked);
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;
@@ -2079,7 +2120,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.0.6 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.0.7 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -2105,12 +2146,16 @@ void bbw_install(void) {
             int argno = regs_mode ? 1 : ents[i].nargs;
             err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
         }
-        if (!err) { ents[i].active = 1; installed++; pr_info("[KPMMON] hooked %s nr=%d", ents[i].sym, ents[i].nr); }
+        if (!err) {
+            ents[i].active = 1; installed++;
+            if (ents[i].sym[0] == '_') compat_hooked++;
+            pr_info("[KPMMON] hooked %s nr=%d", ents[i].sym, ents[i].nr);
+        }
         else pr_info("[KPMMON] hook fail %s nr=%d err=%d", ents[i].sym, ents[i].nr, err);
     }
-    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d",
-            found, miss, installed, compat_arm64);
-    emit(BW_LIFECYCLE, "v7.0.6-init ts=cntvct cntfrq", 0);
+    pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d compat_hooks=%d",
+            found, miss, installed, compat_arm64, compat_hooked);
+    emit(BW_LIFECYCLE, "v7.0.7-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -2130,5 +2175,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.0.6 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.0.7 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }
