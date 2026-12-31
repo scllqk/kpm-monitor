@@ -13,6 +13,10 @@
   stage MASK                  ctl0 stage=MASK 动态 hook 分级
   selftest                    ctl0 selftest
   freeze 0|1                  ctl0 freeze_on_kill=0|1
+  full 0|1                    ctl0 full=0|1 全量内容流开关（事件 55 READ_FULL）
+  fullpath SUB                只采路径含 SUB 的 fd（空串清除过滤）
+  fullpid PID                只采该 pid（0=全部）
+  fullcap BYTES              每 fd 字节上限（1024..4194304，0=默认 256KB）
   decode <args...>            透传给同目录 kpmmon_show.py
   diff <before> <after>       比较两个 dump 的检测项与 KILL 是否消失
 
@@ -190,6 +194,18 @@ def cmd_selftest(a):
 def cmd_freeze(a):
     return cmd_simple_ctl(a, f"freeze_on_kill={a.value}")
 
+def cmd_full(a):
+    return cmd_simple_ctl(a, f"full={a.value}")
+
+def cmd_fullpath(a):
+    return cmd_simple_ctl(a, f"fullpath={a.value}")
+
+def cmd_fullpid(a):
+    return cmd_simple_ctl(a, f"fullpid={a.value}")
+
+def cmd_fullcap(a):
+    return cmd_simple_ctl(a, f"fullcap={a.value}")
+
 def cmd_diff(a):
     cmd = [sys.executable, SHOW_PY, a.after, "--summary-diff", a.before]
     if a.maps: cmd += ["--maps", a.maps]
@@ -250,6 +266,22 @@ def build_parser():
     pf = sub.add_parser("freeze", help="ctl0 freeze_on_kill=0|1")
     pf.add_argument("value", choices=("0", "1"))
     pf.set_defaults(func=cmd_freeze)
+
+    pfu = sub.add_parser("full", help="ctl0 full=0|1 全量内容流")
+    pfu.add_argument("value", choices=("0", "1"))
+    pfu.set_defaults(func=cmd_full)
+
+    pfp = sub.add_parser("fullpath", help="ctl0 fullpath=SUB 路径子串过滤")
+    pfp.add_argument("value")
+    pfp.set_defaults(func=cmd_fullpath)
+
+    pfpid = sub.add_parser("fullpid", help="ctl0 fullpid=PID 只采该 pid")
+    pfpid.add_argument("value")
+    pfpid.set_defaults(func=cmd_fullpid)
+
+    pfc = sub.add_parser("fullcap", help="ctl0 fullcap=BYTES 每 fd 上限")
+    pfc.add_argument("value")
+    pfc.set_defaults(func=cmd_fullcap)
 
     pdif = sub.add_parser("diff", help="比较两个 dump（before -> after）")
     pdif.add_argument("before")

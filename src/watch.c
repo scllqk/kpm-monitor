@@ -180,6 +180,11 @@ static int bbw_strlen(const char *s) {
 }
 
 static volatile int full_on;   /* v7.0.4 Phase 3b 全量内容流开关（定义见 full_table 处） */
+static int full_match(u32_t pid, const char *path);   /* v7.0.5 前向声明 */
+static char full_path_sub[48]; /* v7.0.5 fullpath= 路径子串过滤（空=不过滤） */
+static volatile int full_sub_on; /* fullpath 子串是否生效（release/acquire 保护字符串读） */
+static u32_t full_pid;         /* v7.0.5 fullpid= 只采该 pid（0=全部） */
+static u32_t full_cap_bytes = 262144u; /* v7.0.5 fullcap= 每 fd 字节上限 */
 
 /* ---------- 内核符号与 ABI ---------- */
 static long (*getuid_p)(void) = 0;
