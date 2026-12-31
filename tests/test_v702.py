@@ -79,6 +79,28 @@ class TestV702(unittest.TestCase):
         self.assertIn(f"events={len(EVENTS)}", out)
 
 
+class TestCompatTag(unittest.TestCase):
+    """v7.0.9: type bit15 = 32 位 compat 任务；宿主掩码解码并打 [32b]。"""
+
+    def test_bit15_masked_and_marked(self):
+        raw = pack(0x8000 | 1, 1, [])   # OPENAT tagged compat
+        raw = raw[:40] + b"/proc/self/status".ljust(88, b"\0")
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(raw)
+            path = f.name
+        try:
+            out = subprocess.run([sys.executable, SHOW, path, "all"],
+                                 capture_output=True, text=True, check=True).stdout
+            js = subprocess.run([sys.executable, SHOW, path, "all", "--jsonl"],
+                                capture_output=True, text=True, check=True).stdout
+        finally:
+            os.unlink(path)
+        self.assertIn("OPENAT", out)
+        self.assertIn("/proc/self/status", out)
+        self.assertIn("[32b]", out)
+        self.assertIn('"compat": true', js)
+
+
 class TestReadFull(unittest.TestCase):
     def _ev(self, seq, off, chunk, data):
         d = struct.pack("<iiQII", 7, len(data), off, chunk, 0) + data.ljust(64, b"\0")

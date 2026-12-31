@@ -449,13 +449,15 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     __atomic_add_fetch(&fuse_events, 1, __ATOMIC_RELAXED);
 
     bw_u32_t pid = (bw_u32_t)bw_hook_getpid();
+    bw_u16_t wtype = type;
+    if (bw_hook_task_compat()) wtype |= 0x8000u;   /* v7.0.9: 事件 type bit15 = 32 位 compat 任务 */
     bw_u32_t hval = bw_hash_data(data, len == 0 ? BW_PAYLOAD : len, len == 0);
 
     for (int i = 0; i < BW_DEDUP_SLOTS; i++) {
         struct bw_dedup *dd = &h->dedup[i];
-        if (!dd->hash || dd->type != type || dd->hash != hval) continue;
+        if (!dd->hash || dd->type != wtype || dd->hash != hval) continue;
         struct bw_slot *s = &g_slots[cpu * g_per_cpu + (dd->seq & (g_per_cpu - 1))];
-        if (s->ev.seq != dd->seq || s->ev.type != type) { dd->hash = 0; continue; }
+        if (s->ev.seq != dd->seq || s->ev.type != wtype) { dd->hash = 0; continue; }
         bw_u16_t n = ++s->ev.n;
         if ((n & 127) == 0) {
             bw_u32_t nseq = 0;
@@ -484,7 +486,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         ev.uid = uid;
         ev.pid = pid;
         ev.seq = nseq;
-        ev.type = type;
+        ev.type = wtype;
         ev.n = 1;
         for (int i = 0; i < BW_PAYLOAD; i++) ev.data[i] = 0;
         if (data) {
@@ -499,7 +501,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         bw_publish(cpu, w, &ev);
         __atomic_add_fetch(&fuse_commit, 1, __ATOMIC_RELAXED);
         bw_u32_t di = h->dedup_next++ & (BW_DEDUP_SLOTS - 1);
-        h->dedup[di].type = type;
+        h->dedup[di].type = wtype;
         h->dedup[di].hash = hval;
         h->dedup[di].slot = (bw_u32_t)(w & (g_per_cpu - 1));
         h->dedup[di].seq = ev.seq;

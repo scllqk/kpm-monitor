@@ -58,6 +58,7 @@ extern bw_ulong_t bw_hook_now(void);       /* cntvct_el0 */
 extern bw_u32_t bw_hook_cntfrq(void);      /* cntfrq_el0 */
 extern int bw_hook_uid_wanted(bw_u32_t uid, bw_u16_t type);
 extern void bw_hook_fill_comm(struct bw_evt *e);
+int bw_hook_task_compat(void);
 extern bw_u16_t bw_hook_disp_n(bw_u16_t type, const char *data, int len,
                                bw_u16_t n, bw_u32_t pid);
 extern long bw_hook_copy_to_user(void *dst, const void *src, bw_ulong_t len);

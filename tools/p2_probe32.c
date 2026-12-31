@@ -32,6 +32,13 @@ int main(void) {
         fcntl(fd2, F_GETFL, 0);
         close(fd2);
     }
+    /* v7.0.9: legacy AArch32 open(nr5) + getdents(nr141, 旧 linux_dirent 布局) */
+    {
+        int f3 = (int)syscall(5, "/proc/self/status", O_RDONLY, 0);
+        if (f3 >= 0) close(f3);
+        int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+        if (dfd >= 0) { char dbuf[1024]; syscall(141, dfd, dbuf, (long)sizeof dbuf); close(dfd); }
+    }
     void *p = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != MAP_FAILED) mprotect(p, 4096, PROT_READ);
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);

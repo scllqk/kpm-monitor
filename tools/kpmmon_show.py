@@ -103,9 +103,9 @@ MODES = {"sig", "path", "all", "trace", "proc", "read"}
 Event = namedtuple("Event",
     "ts uid pid seq typ n comm val raw pc lr fp sp pc_sym lr_sym "
     "path ret sig code caller_tag orig_type hits "
-    "frames stack_pid clone_child clone_parent clone_flags collapse",
+    "frames stack_pid clone_child clone_parent clone_flags collapse compat",
     defaults=(b"", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, (), 0,
-              (), 0, 0, 0, 0, 0))
+              (), 0, 0, 0, 0, 0, 0))
 
 def decode_value(typ, d):
     if typ in PATHTYPES | {15}:
@@ -470,11 +470,13 @@ def read_events(path):
     out = []
     for i in range(len(b) // esz):
         o = i * esz
-        ts, uid, pid, seq, typ, n = struct.unpack_from("<QIIIHH", b, o)
+        ts, uid, pid, seq, rtyp, n = struct.unpack_from("<QIIIHH", b, o)
+        compat = 1 if (rtyp & 0x8000) else 0   # v7.0.9: type bit15 = 32 位 compat 任务
+        typ = rtyp & 0x7FFF
         d = b[o+40:o+esz]
         comm = b[o+24:o+40].rstrip(b"\0").decode(errors="replace")
         val = decode_value(typ, d)
-        out.append(Event(ts, uid, pid, seq, typ, n, comm, val, d, **_meta(typ, d)))
+        out.append(Event(ts, uid, pid, seq, typ, n, comm, val, d, compat=compat, **_meta(typ, d)))
     return out, esz
 
 def load_events(paths):
@@ -635,8 +637,9 @@ def line(e, mark=" ", clock=None):
     ts, uid, pid, seq, typ, n, comm, val = e[:8]
     t = f" {clock.label(ts):>34s}" if clock and clock.active else ""
     c = f" [cross-cpu x{e.collapse}]" if e.collapse > 1 else ""
+    c32 = " [32b]" if e.compat else ""
     return (f"{mark}{seq:6d}{t} u{uid:<6d} p{pid:<6d} "
-            f"{str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}{c}")
+            f"{str(T.get(typ,'TYPE%d'%typ)):11s} x{n:<4d} {comm:16s} {val}{c}{c32}")
 
 # ---------- jsonl / summary / diff / handoff ----------
 
@@ -644,6 +647,8 @@ def event_json(e, clock=None):
     o = {"seq": e.seq, "ts": e.ts, "uid": e.uid, "pid": e.pid,
          "typ": e.typ, "type": T.get(e.typ, f"TYPE{e.typ}"), "n": e.n,
          "comm": e.comm, "val": e.val}
+    if e.compat:
+        o["compat"] = True
     if clock and clock.active:
         o["ts_unit"] = clock.unit
         o["ts_ns"] = round(clock.ns(e.ts))
@@ -714,6 +719,9 @@ def _summary_body(events, out):
     out.append(f"--- per-type counts ({len(events)} events, seq {events[0].seq if events else '-'}..{events[-1].seq if events else '-'}) ---")
     for typ in sorted(cnt):
         out.append(f"  {T.get(typ, 'TYPE%d' % typ):14s} {cnt[typ]:6d}")
+    n32 = sum(1 for e in events if e.compat)
+    if n32:
+        out.append(f"32-bit compat events: {n32}")
     rows, tally = needle_summary(events)
     out.append("--- needle FACCESS/OPENAT/PATH_RET HIT-vs-ENOENT ---")
     for typ in (3, 1, 30):

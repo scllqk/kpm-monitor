@@ -12,8 +12,8 @@
   mark TAG                    ctl0 mark=TAG 打 lifecycle 标记
   stage MASK                  ctl0 stage=MASK 动态 hook 分级
   selftest                    ctl0 selftest
-  watch [--interval S] [--mode all] [--max N]
-                              持续增量排空 ring 并实时解码输出（Ctrl-C 停止）
+  watch [--interval S] [--mode all] [--max N] [--filter REGEX]
+                              持续增量排空 ring + 实时解码 + seq 断档/drop 告警（Ctrl-C 停止）
   freeze 0|1                  ctl0 freeze_on_kill=0|1
   full 0|1                    ctl0 full=0|1 全量内容流开关（事件 55 READ_FULL）
   fullpath SUB                只采路径含 SUB 的 fd（空串清除过滤）
@@ -27,7 +27,7 @@
 设备通过 -s/--serial 指定（可为 IP:port，但从不硬编码）；uid 总由参数传入。
 kpatch 路径由 --kpatch 指定。
 """
-import argparse, os, sys, shlex, subprocess, datetime, time, json, re
+import argparse, os, sys, shlex, subprocess, datetime, time, json, re, struct
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 SHOW_PY = os.path.join(TOOLS_DIR, "kpmmon_show.py")
@@ -201,11 +201,25 @@ def cmd_freeze(a):
 def cmd_compat(a):
     return cmd_simple_ctl(a, f"compat={a.value}")
 
+def _seq_stats(buf):
+    """从 128B 事件流里取 seq：返回 (n, min_seq, max_seq, gap)；空块返回 None。"""
+    if len(buf) < 128:
+        return None
+    seqs = set()
+    for o in range(0, len(buf) - 127, 128):
+        seqs.add(struct.unpack_from("<I", buf, o + 16)[0])
+    if not seqs:
+        return None
+    lo, hi = min(seqs), max(seqs)
+    return len(seqs), lo, hi, (hi - lo + 1) - len(seqs)
+
 def cmd_watch(a):
-    """持续增量排空 ring（dump 消费式）并实时调用 kpmmon_show.py 解码。"""
+    """持续增量排空 ring（dump 消费式）+ 实时解码 + seq 断档/drop 告警。"""
     os.makedirs(a.output_dir, exist_ok=True)
     remote = priv(a, f"touch {shlex.quote(DUMP_PATH)}; cat {shlex.quote(DUMP_PATH)}")
+    rx = re.compile(a.filter) if a.filter else None
     i = 0
+    tot_ev = tot_gap = 0
     try:
         while True:
             r = run_remote(remote, a.serial, a.adb, binary=True)
@@ -217,15 +231,29 @@ def cmd_watch(a):
                 path_out = os.path.join(a.output_dir, f"{a.prefix}_{stamp}.bin")
                 with open(path_out, "wb") as f:
                     f.write(r.stdout)
-                print(f"# {path_out}  {len(r.stdout)} bytes  ({len(r.stdout) // 128} x128B)", flush=True)
-                subprocess.call([sys.executable, SHOW_PY, path_out, a.mode])
+                st = _seq_stats(r.stdout)
+                gap = st[3] if st else 0
+                tot_ev += st[0] if st else 0
+                tot_gap += gap
+                hdr = f"# {path_out}  {len(r.stdout)} bytes"
+                if st:
+                    hdr += f"  seq={st[1]}..{st[2]} n={st[0]}"
+                print(hdr, flush=True)
+                out = subprocess.run([sys.executable, SHOW_PY, path_out, a.mode],
+                                     capture_output=True, text=True).stdout
+                for ln in out.splitlines():
+                    if rx is None or rx.search(ln):
+                        print(ln)
+                if gap:
+                    print(f"[watch] !! seq gap={gap} (ring drops / unread slots?) "
+                          f"cumulative n={tot_ev} gap={tot_gap}", flush=True)
                 sys.stdout.flush()
             i += 1
             if a.max and i >= a.max:
                 break
             time.sleep(a.interval)
     except KeyboardInterrupt:
-        print("watch stopped")
+        print(f"watch stopped: events={tot_ev} seq_gap={tot_gap}")
     return 0
 
 def cmd_full(a):
@@ -307,6 +335,7 @@ def build_parser():
     pw.add_argument("--mode", default="all")
     pw.add_argument("--max", type=int, default=0, help="最多轮询次数（0=无限）")
     pw.add_argument("--prefix", default="watch")
+    pw.add_argument("--filter", default="", help="只输出匹配该正则的解码行")
     pw.add_argument("-o", "--output-dir", default=os.path.expanduser("~/Downloads/kpmmon_watch"))
     pw.set_defaults(func=cmd_watch)
 

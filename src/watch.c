@@ -769,6 +769,12 @@ void bw_hook_comm(char *out, int len) {
     }
 }
 void bw_hook_fill_comm(struct bw_evt *e) { bw_hook_comm(e->comm, 16); }
+/* v7.0.9: TIF_32BIT（arm64 4.19 = bit22）在 thread_info.flags；CONFIG_THREAD_INFO_IN_TASK=y
+ * 时 thread_info 是 task_struct 首成员 → flags 在 current 偏移 0。 */
+int bw_hook_task_compat(void) {
+    unsigned long flags = *(volatile unsigned long *)current;
+    return (int)((flags >> 22) & 1UL);
+}
 
 /* uid 门控：target_uid=0 沿用旧规则（路径类 uid>10000，信号类全记）；
  * target_uid=NNNN 只记目标 uid + 信号/退出类（保留"谁杀的"证据） */
@@ -1079,6 +1085,7 @@ static void caller_evt(int tag, const char *path, void *f, int nr) {
 }
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
+    { static int once = 0; if (!once) { once = 1; pr_info("[KPMMON] diag native flags=%lx", *(volatile unsigned long *)current); } }
     dbg_openat++;
     a->local.data1 = 0;
     char b[96];
@@ -1901,6 +1908,80 @@ static void on_getpeername(hook_fargs3_t *a, void *ud) {
  * arm64 的 compat 表大部分条目复用 native __arm64_sys_*，已由既有钩子覆盖；
  * 这里补 AArch32 专用包装（openat/execve/fcntl/ioctl/getsockopt/readv/preadv/
  * preadv2/ptrace/newfstatat/process_vm_readv/mmap2），符号缺失时 optional 跳过。 */
+/* v7.0.9: 旧 AArch32 open(path, flags, mode)（3 参，无 dirfd）→ 复用 OPENAT 事件与 after 登记 */
+static void on_c_open(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    { static int once2 = 0; if (!once2) { once2 = 1; pr_info("[KPMMON] diag compat flags=%lx", *(volatile unsigned long *)current); } }
+    if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return;
+    dbg_openat++;
+    a->local.data1 = 0;
+    char b[96];
+    if (bbw_copy_path(b, (const void *)sysarg(a, 0), 95) <= 0) { dbg_copyfail++; return; }
+    b[95] = 0;
+    int interesting = path_interesting(b);
+    if (interesting) emit(BW_OPENAT, b, 0);
+    if (interesting) caller_evt(BW_OPENAT, b, a, NR_OPENAT);
+    {
+        char *p = (char *)&a->local.data2;
+        for (int i = 0; i < 48; i++) p[i] = 0;
+        for (int i = 0; i < 47 && b[i]; i++) p[i] = b[i];
+    }
+    if (path_eq(b, BW_DUMP_PATH) && uid_can_drain()) { dbg_magic++; a->local.data1 = 1; }
+    else if (path_eq(b, BW_PEEK_PATH) && uid_can_peek()) { dbg_magic++; a->local.data1 = 2; }
+}
+static void on_c_openat_after(hook_fargs4_t *a, void *ud) {
+    if (__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) on_openat_after(a, ud);
+}
+/* v7.0.9: AArch32 getdents（旧 linux_dirent: ino4@0 off4@4 reclen2@8 name@10） */
+static void on_c_getdents(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return;
+    char d[PAYLOAD];
+    for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+    *(int *)&d[0] = (int)sysarg(a, 0);
+    *(int *)&d[4] = (int)sysarg(a, 2);
+    emit(BW_GETDENTS, d, 8);
+    {
+        char gp[64];
+        u32_t gpid = getpid_p ? (u32_t)getpid_p() : 0;
+        fd_get(gpid, (int)sysarg(a, 0), gp, sizeof(gp));
+        if (path_interesting(gp)) caller_evt(BW_GETDENTS, gp, a, NR_GETDENTS64);
+    }
+    a->local.data0 = (ulong_t)sysarg(a, 1);
+    a->local.data1 = (ulong_t)sysarg(a, 0);
+}
+static void on_c_getdents_after(hook_fargs3_t *a, void *ud) {
+    (void)ud;
+    if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return;
+    long n = (long)a->ret;
+    if (n <= 0 || !a->local.data0 || !user_read_p) return;
+    u32_t pid = getpid_p ? (u32_t)getpid_p() : 0;
+    int fd = (int)a->local.data1;
+    u32_t uid = (u32_t)(getuid_p ? getuid_p() : 0);
+    if (!bw_hook_uid_wanted(uid, BW_DIRENT)) return;
+    char *buf = (char *)a->local.data0;
+    long pos = 0;
+    long lim = n < 65536 ? n : 65536;
+    int entries = 0;
+    while (pos + 10 <= lim && entries < 128) {
+        unsigned short reclen = 0;
+        if (user_read_p(&reclen, buf + pos + 8, 2) != 0) break;
+        if (reclen < 10 || pos + reclen > lim) break;
+        char name[32];
+        for (int i = 0; i < 31; i++) name[i] = 0;
+        user_read_p(name, buf + pos + 10, 31);   /* compat d_name */
+        entries++;
+        if (name[0]) {
+            char d[PAYLOAD];
+            for (int i = 0; i < PAYLOAD; i++) d[i] = 0;
+            *(int *)&d[0] = fd;
+            *(int *)&d[4] = (int)pid;
+            for (int i = 0; i < 40 && name[i]; i++) d[8 + i] = name[i];
+            emit(BW_DIRENT, d, PAYLOAD);
+        }
+        pos += reclen;
+    }
+}
 #define COMPAT_GUARD(h, body) do { if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return; body; } while (0)
 static void on_c_openat(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_openat(a, ud)); }
 static void on_c_execve(hook_fargs3_t *a, void *ud) { COMPAT_GUARD(a, on_execve(a, ud)); }
@@ -1912,6 +1993,9 @@ static void on_c_preadv(hook_fargs4_t *a, void *ud) { COMPAT_GUARD(a, on_preadv(
 static void on_c_preadv2(hook_fargs5_t *a, void *ud) { COMPAT_GUARD(a, on_preadv2(a, ud)); }
 static void on_c_procvmread(hook_fargs6_t *a, void *ud) { COMPAT_GUARD(a, on_procvmread(a, ud)); }
 /* aarch32 pread64: fd, buf, count, pos_lo, pos_hi（5 参，64 位 offset 拆两个 32 位寄存器） */
+static void on_c_pread64_after(hook_fargs4_t *a, void *ud) {
+    if (__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) on_pread_after(a, ud);
+}
 static void on_c_pread64(hook_fargs5_t *a, void *ud) {
     (void)ud;
     if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return;
@@ -1990,7 +2074,9 @@ static struct hook_ent ents[] = {
     {"sys_getsockname", 3, on_getsockname, 0, 0, 0, 204, 0, 204},
     {"sys_getpeername", 3, on_getpeername, 0, 0, 0, 205, 0, 205},
     /* v7.0.7 P2: 32 位 compat 专用包装（optional，缺失则跳过） */
-    {"__arm64_compat_sys_openat", 4, on_c_openat, on_openat_after, 0, 0, 0, 1, 56},
+    {"__arm64_compat_sys_openat", 4, on_c_openat, on_c_openat_after, 0, 0, 0, 1, 56},
+    {"__arm64_compat_sys_open", 3, on_c_open, on_c_openat_after, 0, 0, 0, 1, 5},
+    {"__arm64_compat_sys_getdents", 3, on_c_getdents, on_c_getdents_after, 0, 0, 0, 1, 141},
     {"__arm64_compat_sys_execve", 3, on_c_execve, 0, 0, 0, 0, 1, 221},
     {"__arm64_compat_sys_fcntl", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25},
     {"__arm64_compat_sys_fcntl64", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25},
@@ -2003,7 +2089,7 @@ static struct hook_ent ents[] = {
     {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
     {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222},
-    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_pread_after, 0, 0, 0, 1, 67},
+    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_c_pread64_after, 0, 0, 0, 1, 67},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -2119,7 +2205,7 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v7.0.8-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.0.9-selftest", 0);
         } else {
             goto do_status;
         }
@@ -2214,7 +2300,7 @@ void bbw_install(void) {
     bw_filter_reset();
     bw_ring_init();   /* dynamic CPU rings before any hook goes live */
 
-    pr_info("[KPMMON] v7.0.8 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
+    pr_info("[KPMMON] v7.0.9 init uid=%d pid=%d c2u=%d(%s) sfu=%d nf=%d regs=%d comm=%d arm64sys=%d cpus=%u per_cpu=%u cntfrq=%u",
             getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
             c2u_raw ? "raw" : "arch", strncpy_from_user_p ? 1 : 0,
             (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off, compat_arm64,
@@ -2249,7 +2335,7 @@ void bbw_install(void) {
     }
     pr_info("[KPMMON] resolve summary found=%d miss=%d installed=%d arm64sys=%d compat_hooks=%d",
             found, miss, installed, compat_arm64, compat_hooked);
-    emit(BW_LIFECYCLE, "v7.0.8-init ts=cntvct cntfrq", 0);
+    emit(BW_LIFECYCLE, "v7.0.9-init ts=cntvct cntfrq", 0);
 }
 
 void bbw_uninstall(void) {
@@ -2269,5 +2355,5 @@ void bbw_uninstall(void) {
             ents[i].active = 0;
         }
     }
-    pr_info("[KPMMON] v7.0.8 exit seq=%u head=%lu drops=%lu", seq, head, drops);
+    pr_info("[KPMMON] v7.0.9 exit seq=%u head=%lu drops=%lu", seq, head, drops);
 }
