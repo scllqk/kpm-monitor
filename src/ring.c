@@ -71,14 +71,9 @@ static void (*g_revert_creds_p)(const void *) = 0;
 static const void *g_writer_cred = 0;
 
 static struct bw_ring_hdr *g_hdr;
-static struct bw_slot **g_chunks;        /* [nr_cpus * BW_CHUNKS_PER_CPU] */
-static struct bw_slot **g_pool;          /* free pool */
-static volatile bw_u32_t g_pool_top = 0;
-static volatile bw_u32_t g_pool_lock = 0;
-static volatile bw_u32_t g_chunks_alloc = 0;
-static char *g_bounce;                   /* host drain bounce */
-static char *g_daemon_bounce;            /* kthread drain bounce (separate!) */
-static volatile bw_ulong_t g_pool_wait = 0, g_backlog_wait = 0;
+static struct bw_slot *g_slots;              /* cpus * g_per_cpu contiguous */
+static char *g_bounce;                       /* host drain bounce */
+static char *g_daemon_bounce;                /* kthread drain bounce */
 static volatile bw_ulong_t g_daemon_writes = 0, g_daemon_events = 0;
 static volatile bw_u32_t g_cred_off = 0;
 static struct bw_file *g_stream_file;
@@ -87,7 +82,7 @@ static volatile bw_ulong_t g_stream_bytes = 0;
 static struct task_struct *g_daemon;
 static volatile int stream_on = 1;
 
-static bw_u32_t g_nr_cpus = 0, g_per_cpu = BW_CHUNK_SLOTS;
+static bw_u32_t g_nr_cpus = 0, g_per_cpu = BW_PER_CPU_DEFAULT;
 static void *(*g_vzalloc_p)(unsigned long) = 0;
 static void (*g_vfree_p)(const void *) = 0;
 static int g_dynamic = 0;
@@ -148,6 +143,44 @@ static void *resolve_vzalloc(void) {
     void *p = (void *)kallsyms_lookup_name("vzalloc");
     if (!p) p = (void *)kallsyms_lookup_name("vzalloc_noprof");
     return p;
+}
+
+/* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
+ * /data/local/tmp (kernel_write returns -EACCES). Capture the kpatch process's
+ * root cred in init (process context) and temporarily override it during writes.
+ * Use KP's `task_struct_offset.cred_offset` (resolved at KPM load).
+ */
+static const void *capture_kpatch_cred(void) {
+    int off = (int)task_struct_offset.cred_offset;
+    if (off <= 0 || off > 16384) return 0;
+    bw_ulong_t task = (bw_ulong_t)get_current();
+    if (!task) return 0;
+    const void *cred = *(const void * const *)((const char *)task + off);
+    if ((bw_ulong_t)cred < 0xffff000000000000UL) return 0;
+    /* kpatch exits right after load; pin cred->usage so kthread never holds a
+     * freed cred pointer in override_creds (would UAF in SELinux check). */
+    __atomic_add_fetch((int *)cred, 1, __ATOMIC_RELAXED);
+    g_cred_off = (bw_u32_t)off;
+    return cred;
+}
+
+static void *chunk_zalloc(void) {
+    if (!g_vzalloc_p) return 0;
+    return g_vzalloc_p((bw_ulong_t)BW_CHUNK_BYTES);
+}
+
+static void daemon_wake(void) {
+    if (g_wake_up_process_p && g_daemon) g_wake_up_process_p(g_daemon);
+}
+
+static inline bw_ulong_t daif_save(void) {
+    bw_ulong_t f;
+    asm volatile("mrs %0, daif" : "=r"(f) :: "memory");
+    asm volatile("msr daifset, #2" ::: "memory");
+    return f;
+}
+static inline void daif_restore(bw_ulong_t f) {
+    asm volatile("msr daif, %0" :: "r"(f) : "memory");
 }
 
 /* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
@@ -257,64 +290,57 @@ void bw_ring_init(void) {
     g_writer_cred = capture_kpatch_cred();
 
     g_nr_cpus = nr;
-    g_per_cpu = BW_CHUNK_SLOTS;
     g_dynamic = 0;
     if (g_vzalloc_p && g_vfree_p) {
         struct bw_ring_hdr *h = (struct bw_ring_hdr *)g_vzalloc_p(
             (bw_ulong_t)nr * sizeof(struct bw_ring_hdr));
-        struct bw_slot **ch = (struct bw_slot **)g_vzalloc_p(
-            (bw_ulong_t)nr * BW_CHUNKS_PER_CPU * sizeof(struct bw_slot *));
-        struct bw_slot **pool = (struct bw_slot **)g_vzalloc_p(
-            (bw_ulong_t)BW_POOL_CAP * sizeof(struct bw_slot *));
         char *bounce = (char *)g_vzalloc_p((bw_ulong_t)BW_MAX_DRAIN_EVT * BW_EVT_SZ);
         char *dbounce = (char *)g_vzalloc_p((bw_ulong_t)BW_MAX_DRAIN_EVT * BW_EVT_SZ);
-        if (h && ch && pool && bounce && dbounce) {
-            g_hdr = h; g_chunks = ch; g_pool = pool;
+        bw_u32_t p2 = BW_PER_CPU_DEFAULT;
+        struct bw_slot *slots = 0;
+        while (h && bounce && dbounce && p2 >= BW_MIN_PER_CPU) {
+            slots = (struct bw_slot *)g_vzalloc_p(
+                (bw_ulong_t)nr * p2 * sizeof(struct bw_slot));
+            if (slots) break;
+            p2 >>= 1;
+        }
+        if (h && bounce && dbounce && slots) {
+            g_hdr = h; g_slots = slots; g_per_cpu = p2;
             g_bounce = bounce; g_daemon_bounce = dbounce;
             g_dynamic = 1;
         } else {
             if (h) g_vfree_p(h);
-            if (ch) g_vfree_p(ch);
-            if (pool) g_vfree_p(pool);
             if (bounce) g_vfree_p(bounce);
             if (dbounce) g_vfree_p(dbounce);
+            if (slots) g_vfree_p(slots);
         }
     }
     if (!g_dynamic) {
         g_nr_cpus = nr <= 8 ? nr : 8u;
         g_per_cpu = BW_MIN_PER_CPU;
-        g_hdr = g_hdr_fb; g_chunks = g_chunks_fb;
-        g_pool = g_pool_fb; g_bounce = g_bounce_fb; g_daemon_bounce = g_bounce_fb;
+        g_hdr = g_hdr_fb; g_slots = g_slots_fb;
+        g_bounce = g_bounce_fb; g_daemon_bounce = g_bounce_fb;
         pr_info("[KPMMON] ring static fallback cpus=%u per_cpu=%u", g_nr_cpus, g_per_cpu);
     }
     for (bw_u32_t i = 0; i < BW_MAX_CPUS; i++) cpu_mpidr_map[i] = 0;
     for (int i = 0; i < 256; i++) cpu_fast[i] = 0xff;
 
-    /* Preallocate initial chunks (no allocation in hook context). */
-    for (bw_u32_t c = 0; c < g_nr_cpus; c++) {
-        for (bw_u32_t k = 0; k < BW_INIT_CHUNKS_PER_CPU; k++) {
-            struct bw_slot *p = chunk_zalloc();
-            if (p) { pool_push(p); g_chunks_alloc++; }
-            else break;
-        }
-    }
-    pr_info("[KPMMON] ring elastic cpus=%u chunk=%u max_chunks=%u pool=%u dynamic=%d cred=%d cred_off=%u",
-            g_nr_cpus, BW_CHUNK_SLOTS, BW_CHUNKS_PER_CPU, (unsigned)g_pool_top, g_dynamic,
-            g_writer_cred ? 1 : 0, g_cred_off);
+    pr_info("[KPMMON] ring large cpus=%u per_cpu=%u bytes=%lu dynamic=%d cred=%d cred_off=%u",
+            g_nr_cpus, g_per_cpu,
+            (bw_ulong_t)g_nr_cpus * g_per_cpu * sizeof(struct bw_slot),
+            g_dynamic, g_writer_cred ? 1 : 0, g_cred_off);
 
     if (g_filp_open_p) {
         g_stream_file = g_filp_open_p(BW_STREAM_PATH, BW_STREAM_FLAGS, 0600u);
         if ((unsigned long)g_stream_file >= (unsigned long)-4095UL) {
-            pr_info("[KPMMON] stream open failed err=%ld",
-                    -(long)(unsigned long)g_stream_file);
+            pr_info("[KPMMON] stream open failed err=%ld", -(long)(unsigned long)g_stream_file);
             g_stream_file = 0;
         }
     }
     if (g_kthread_create_p && g_wake_up_process_p) {
         g_daemon = g_kthread_create_p(bw_daemon_fn, 0, -1, "kpmmond");
         if (g_daemon && (unsigned long)g_daemon >= (unsigned long)-4095UL) {
-            pr_info("[KPMMON] stream kthread failed err=%ld",
-                    -(long)(unsigned long)g_daemon);
+            pr_info("[KPMMON] stream kthread failed err=%ld", -(long)(unsigned long)g_daemon);
             g_daemon = 0;
         } else if (g_daemon) {
             g_wake_up_process_p(g_daemon);
@@ -341,8 +367,8 @@ static bw_ulong_t bw_drain_common(char *kbuf, bw_ulong_t max, int peek, bw_ulong
             bw_ulong_t w = __atomic_load_n(&g_hdr[c].head, __ATOMIC_ACQUIRE);
             bw_ulong_t t = __atomic_load_n(&g_hdr[c].tail, __ATOMIC_ACQUIRE);
             if (cur[c] < t) cur[c] = t;
-            if (cur[c] >= w) continue;
-            struct bw_slot *s = bw_slot_ptr(c, cur[c]);
+            if (cur[c] >= w || cur[c] - t >= g_per_cpu) continue;
+            struct bw_slot *s = &g_slots[c * g_per_cpu + (cur[c] & (g_per_cpu - 1))];
             bw_u32_t committed = __atomic_load_n(&s->committed, __ATOMIC_ACQUIRE);
             if (!committed || committed != s->ev.seq) {
                 int tries = 0;
@@ -371,7 +397,6 @@ static bw_ulong_t bw_drain_common(char *kbuf, bw_ulong_t max, int peek, bw_ulong
             if (!__atomic_compare_exchange_n(&h->tail, &expected, cur[best],
                                              0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 break;
-            recycle_chunk((bw_u32_t)best, cur[best]);
         }
         written++;
     }
@@ -389,11 +414,6 @@ static bw_ulong_t bw_drain_common(char *kbuf, bw_ulong_t max, int peek, bw_ulong
 static int bw_daemon_fn(void *unused) {
     bw_u32_t ticks = 0;
     while (g_kthread_should_stop_p && !g_kthread_should_stop_p()) {
-        if (g_vzalloc_p && g_pool_top < 2u * g_nr_cpus &&
-            g_chunks_alloc < g_nr_cpus * BW_CHUNKS_PER_CPU) {
-            struct bw_slot *p = chunk_zalloc();
-            if (p) { pool_push(p); __atomic_add_fetch(&g_chunks_alloc, 1, __ATOMIC_RELAXED); }
-        }
         if (__atomic_load_n(&stream_on, __ATOMIC_ACQUIRE) &&
             g_stream_file && g_kernel_write_p && !__atomic_load_n(&ring_off, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&active_drain, 1, __ATOMIC_SEQ_CST);
@@ -419,13 +439,11 @@ static int bw_daemon_fn(void *unused) {
         if (g_msleep_interruptible_p) g_msleep_interruptible_p(10);
         if (++ticks >= 1000u) {
             ticks = 0;
-            pr_info("[KPMMON] daemon stats events=%lu writes=%lu bytes=%lu pool=%u alloc=%u pool_wait=%lu backlog_wait=%lu",
+            pr_info("[KPMMON] daemon stats events=%lu writes=%lu bytes=%lu per_cpu=%u cpus=%u",
                     __atomic_load_n(&g_daemon_events, __ATOMIC_RELAXED),
                     __atomic_load_n(&g_daemon_writes, __ATOMIC_RELAXED),
                     __atomic_load_n(&g_stream_bytes, __ATOMIC_RELAXED),
-                    (unsigned)g_pool_top, (unsigned)g_chunks_alloc,
-                    __atomic_load_n(&g_pool_wait, __ATOMIC_RELAXED),
-                    __atomic_load_n(&g_backlog_wait, __ATOMIC_RELAXED));
+                    (unsigned)g_per_cpu, (unsigned)g_nr_cpus);
         }
     }
     return 0;
@@ -434,15 +452,11 @@ static int bw_daemon_fn(void *unused) {
 static void do_reset(void) {
     for (bw_u32_t c = 0; c < g_nr_cpus; c++) {
         struct bw_ring_hdr *h = &g_hdr[c];
-        for (bw_u32_t ci = 0; ci < BW_CHUNKS_PER_CPU; ci++) {
-            struct bw_slot *p = __atomic_load_n(&g_chunks[c * BW_CHUNKS_PER_CPU + ci],
-                                                __ATOMIC_ACQUIRE);
-            if (p) for (bw_u32_t i = 0; i < BW_CHUNK_SLOTS; i++)
-                __atomic_store_n(&p[i].committed, 0, __ATOMIC_RELAXED);
-        }
         __atomic_store_n(&h->head, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&h->tail, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&h->drops, 0, __ATOMIC_RELAXED);
+        for (bw_u32_t i = 0; i < g_per_cpu; i++)
+            __atomic_store_n(&g_slots[c * g_per_cpu + i].committed, 0, __ATOMIC_RELAXED);
         for (int i = 0; i < BW_DEDUP_SLOTS; i++) h->dedup[i].hash = 0;
         h->dedup_next = 0;
     }
@@ -484,24 +498,12 @@ void bw_ring_shutdown(void) {
     g_daemon = 0;
     if (g_stream_file && g_filp_close_p) g_filp_close_p(g_stream_file, 0);
     g_stream_file = 0;
-    for (bw_u32_t c = 0; c < g_nr_cpus; c++) {
-        for (bw_u32_t ci = 0; ci < BW_CHUNKS_PER_CPU; ci++) {
-            bw_u32_t idx = c * BW_CHUNKS_PER_CPU + ci;
-            struct bw_slot *p = __atomic_load_n(&g_chunks[idx], __ATOMIC_ACQUIRE);
-            if (p) { __atomic_store_n(&g_chunks[idx], 0, __ATOMIC_RELEASE); pool_push(p); }
-        }
-    }
-    for (bw_u32_t i = 0; i < g_pool_top; i++) {
-        if (g_dynamic && g_vfree_p && g_pool[i]) g_vfree_p(g_pool[i]);
-        g_pool[i] = 0;
-    }
-    g_pool_top = 0; g_chunks_alloc = 0;
     if (g_dynamic && g_vfree_p) {
-        g_vfree_p(g_chunks); g_vfree_p(g_pool); g_vfree_p(g_bounce);
+        g_vfree_p(g_slots);
         if (g_daemon_bounce != g_bounce) g_vfree_p(g_daemon_bounce);
-        g_vfree_p(g_hdr);
+        g_vfree_p(g_bounce); g_vfree_p(g_hdr);
     }
-    g_hdr = 0; g_chunks = 0; g_pool = 0; g_bounce = 0; g_daemon_bounce = 0; g_dynamic = 0;
+    g_hdr = 0; g_slots = 0; g_bounce = 0; g_daemon_bounce = 0; g_dynamic = 0;
 }
 
 static void fuse_trip(const char *why) {
@@ -606,37 +608,29 @@ static inline void daif_restore(bw_ulong_t f) {
     asm volatile("msr daif, %0" :: "r"(f) : "memory");
 }
 
-/* v7.0: elastic backlog. Only when the whole per-CPU chunk window is full
- * (kthread drain slower than writers) we wake kthread and wait for space —
- * no event is dropped. */
+/* v7.0: large contiguous per-CPU ring (65536 slots/CPU), no hook-side spin.
+ * Hook context cannot sleep; spinning locks caused hard lockups on PREEMPT.
+ * When physical ring is full, drop-new with explicit accounting. */
 static bw_ulong_t bw_reserve_seq(struct bw_ring_hdr *h, bw_u32_t *seq_out) {
-    bw_u32_t spins = 0;
-    for (;;) {
-        bw_ulong_t w = __atomic_load_n(&h->head, __ATOMIC_RELAXED);
-        bw_ulong_t t = __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
-        if (w - t < BW_MAX_BACKLOG) break;
-        __atomic_add_fetch(&g_backlog_wait, 1, __ATOMIC_RELAXED);
-        daemon_wake();
-        asm volatile("yield" ::: "memory");
-        if (++spins > 20000000u) { *seq_out = 0; return (bw_ulong_t)-1; }
-    }
     bw_ulong_t f = daif_save();
     bw_u32_t seq = __atomic_add_fetch(&evt_seq, 1, __ATOMIC_RELAXED);
-    bw_ulong_t w = __atomic_fetch_add(&h->head, 1, __ATOMIC_ACQ_REL);
-    daif_restore(f);
-    /* preemption between the pre-check and fetch_add could let head overrun
-     * the chunk window; roll back with CAS so chunk index never wraps onto a
-     * live chunk. */
-    if (w - __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE) >= BW_MAX_BACKLOG) {
-        bw_ulong_t exp = w + 1;
-        if (__atomic_compare_exchange_n(&h->head, &exp, w, 0,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            *seq_out = 0;
-            return (bw_ulong_t)-1;
-        }
+    bw_ulong_t w = __atomic_load_n(&h->head, __ATOMIC_RELAXED);
+    bw_ulong_t t = __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
+    if (w - t >= g_per_cpu) {
+        daif_restore(f);
+        *seq_out = 0;
+        return (bw_ulong_t)-1;
     }
+    w = __atomic_fetch_add(&h->head, 1, __ATOMIC_ACQ_REL);
+    daif_restore(f);
     *seq_out = seq;
     return w;
+}
+
+static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
+    struct bw_slot *s = &g_slots[cpu * g_per_cpu + (w & (g_per_cpu - 1))];
+    bw_copy_evt(&s->ev, ev);
+    __atomic_store_n(&s->committed, ev->seq, __ATOMIC_RELEASE);
 }
 
 static void bw_publish(bw_u32_t cpu, bw_ulong_t w, const struct bw_evt *ev) {
@@ -672,7 +666,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     int ok = 0;
     bw_u32_t uid = 0;
     __atomic_add_fetch(&active_put, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_chunks) goto out;
+    if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_slots) goto out;
     if (!bw_fuse_ok()) goto out;
     if (!(bw_stage_mask() & stage)) goto out;
     uid = (bw_u32_t)bw_hook_getuid();
@@ -681,8 +675,9 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
 
     bw_u32_t cpu = cur_cpu();
     struct bw_ring_hdr *h = &g_hdr[cpu];
-    /* v7.0: high-water priority admission and fixed-capacity drop-new removed;
-     * backpressure is handled by elastic chunk pool + kthread drain. */
+    bw_ulong_t used = __atomic_load_n(&h->head, __ATOMIC_RELAXED) -
+                      __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
+    if (used >= g_per_cpu) { bw_account_drop(type, 0); goto out; }
     if (type == 40) {
         if (__atomic_add_fetch(&cap_caller, 1, __ATOMIC_RELAXED) > BW_CALLER_CAP) goto out;
     } else if (type == 41) {
@@ -707,7 +702,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
     for (int i = 0; i < BW_DEDUP_SLOTS; i++) {
         struct bw_dedup *dd = &h->dedup[i];
         if (!dd->hash || dd->type != type || dd->hash != hval) continue;
-        struct bw_slot *s = bw_slot_ptr(cpu, dd->seq);
+        struct bw_slot *s = &g_slots[cpu * g_per_cpu + (dd->seq & (g_per_cpu - 1))];
         if (s->ev.seq != dd->seq || s->ev.type != type) { dd->hash = 0; continue; }
         bw_u16_t n = ++s->ev.n;
         if ((n & 127) == 0) {
@@ -716,7 +711,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
             if (w != (bw_ulong_t)-1) {
                 struct bw_evt ev;
                 bw_copy_evt(&ev, &s->ev);
-                bw_dedup_invalidate(h, (bw_u32_t)(w & (BW_CHUNK_SLOTS - 1)));
+                bw_dedup_invalidate(h, (bw_u32_t)(w & (g_per_cpu - 1)));
                 ev.seq = nseq;
                 ev.n = bw_hook_disp_n(type, data, len, n, pid);
                 bw_publish(cpu, w, &ev);
@@ -731,7 +726,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         bw_u32_t nseq = 0;
         bw_ulong_t w = bw_reserve_seq(h, &nseq);
         if (w == (bw_ulong_t)-1) { bw_account_drop(type, 0); goto out; }
-        bw_dedup_invalidate(h, (bw_u32_t)(w & (BW_CHUNK_SLOTS - 1)));
+        bw_dedup_invalidate(h, (bw_u32_t)(w & (g_per_cpu - 1)));
         struct bw_evt ev;
         ev.ts = bw_hook_now();
         ev.uid = uid;
@@ -754,7 +749,7 @@ int bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage) {
         bw_u32_t di = h->dedup_next++ & (BW_DEDUP_SLOTS - 1);
         h->dedup[di].type = type;
         h->dedup[di].hash = hval;
-        h->dedup[di].slot = (bw_u32_t)(w & (BW_CHUNK_SLOTS - 1));
+        h->dedup[di].slot = (bw_u32_t)(w & (g_per_cpu - 1));
         h->dedup[di].seq = ev.seq;
         ok = 1;
     }
@@ -769,7 +764,7 @@ out:
 /* host-driven drain/peek (128B wire format unchanged) */
 bw_ulong_t bw_ring_drain(char *ubuf, bw_ulong_t count, int peek, bw_ulong_t *drops_out) {
     __atomic_add_fetch(&active_drain, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_chunks || !g_bounce) {
+    if (__atomic_load_n(&ring_off, __ATOMIC_SEQ_CST) || !g_hdr || !g_slots || !g_bounce) {
         __atomic_sub_fetch(&active_drain, 1, __ATOMIC_RELEASE);
         return 0;
     }
@@ -808,5 +803,5 @@ bw_ulong_t bw_drop_class(int idx) {
     return idx >= 0 && idx < BW_DROP_CLASSES ? __atomic_load_n(&drop_class[idx], __ATOMIC_RELAXED) : 0;
 }
 bw_u32_t bw_cpu_count(void) { return g_nr_cpus; }
-bw_u32_t bw_per_cpu_n(void) { return BW_MAX_BACKLOG; }
+bw_u32_t bw_per_cpu_n(void) { return g_per_cpu; }
 bw_u32_t bw_reset_gen(void) { return __atomic_load_n(&reset_gen, __ATOMIC_ACQUIRE); }

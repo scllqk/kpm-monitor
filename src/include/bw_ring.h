@@ -1,4 +1,4 @@
-/* kpm-monitor v7.0.0 — per-CPU lock-free elastic chunk ring + kthread stream drain (128B wire format unchanged)
+/* kpm-monitor v7.0.0 — large per-CPU lock-free ring + kthread stream drain (128B wire format unchanged)
  *
  * References: Linux ftrace lockless ring buffer design (producer/consumer mode),
  * BPF_MAP_TYPE_RINGBUF reserve/submit, KernelTrace kernel/src/ring.c + kapi.c,
@@ -23,11 +23,8 @@ typedef unsigned char  bw_u8_t;
 #define BW_TOTAL_EVT    8192u       /* fixed total event budget */
 #define BW_MAX_CPUS     32u
 #define BW_MIN_PER_CPU  256u
-#define BW_MAX_PER_CPU  2048u
-#define BW_PER_CPU_DEFAULT 2048u
-#define BW_CHUNK_SLOTS  1024u          /* v7.0: 弹性 chunk 池，每块 1024*132B = 132KB */
-#define BW_CHUNKS_PER_CPU 64u          /* 每 CPU 最多 64 块 = 8MB；8T 8CPU 上限 64MB */
-#define BW_INIT_CHUNKS_PER_CPU 4u      /* init 预分配 4 块/CPU = 4MB */
+#define BW_MAX_PER_CPU  65536u
+#define BW_PER_CPU_DEFAULT 65536u  /* v7.0: 大容量连续 ring（8T 8CPU ~69MB），hook 零锁零自旋 */
 #define BW_DEDUP_SLOTS  64
 
 #define BW_ARM_MAX_COMMIT 1000000u
