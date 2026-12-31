@@ -1541,6 +1541,8 @@ void bbw_ctl(const char *args, char *out, int outlen) {
             while (*q >= '0' && *q <= '9') { m = m * 10 + (*q - '0'); q++; }
             bw_set_stage(m);
             pr_info("[KPMMON] stage mask=0x%x", bw_stage_mask());
+        } else if (arg_eq(args, "stream=", 7)) {
+            bw_stream_set(args[7] == '1');
         } else if (arg_eq(args, "freeze_on_kill=", 15)) {
             bw_set_freeze_on_kill(args[15] == '1');
             pr_info("[KPMMON] freeze_on_kill=%d", bw_freeze_on_kill());
@@ -1556,19 +1558,19 @@ void bbw_ctl(const char *args, char *out, int outlen) {
                     getuid_p ? 1 : 0, getpid_p ? 1 : 0, copy_to_user_p ? 1 : 0,
                     (bpf_cfu_p || probe_ur_p || nofault_p) ? 1 : 0, regs_mode, comm_off,
                     bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(), bw_stage_mask());
-            emit(BW_LIFECYCLE, "v6.0.16-selftest", 0);
+            emit(BW_LIFECYCLE, "v7.0.0-selftest", 0);
         } else {
             goto do_status;
         }
     } else {
 do_status:
         u32_t tu = bw_filter_uid();
-        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d cpus=%u per_cpu=%u cntfrq=%u gen=%u stage=0x%x freeze_on_kill=%d frozen=%d stop=%s",
+        pr_info("[KPMMON] status seq=%u head=%lu drops=%lu target=%s comm=%d cpus=%u per_cpu=%u cntfrq=%u gen=%u stage=0x%x freeze_on_kill=%d frozen=%d stop=%s stream=%d stream_bytes=%lu",
                 bw_ring_seq(), bw_ring_head_total(), bw_ring_drops_total(),
                 tu == BW_UID_SILENT ? "silent" : (tu ? "uid" : "all-apps"),
                 comm_off, bw_cpu_count(), bw_per_cpu_n(), bw_hook_cntfrq(),
                 bw_reset_gen(), bw_stage_mask(), bw_freeze_on_kill(),
-                bw_frozen(), bw_stop_reason());
+                bw_frozen(), bw_stop_reason(), bw_stream_on(), bw_stream_bytes());
         pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),

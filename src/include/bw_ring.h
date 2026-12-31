@@ -1,4 +1,4 @@
-/* kpm-monitor v6.0.0 — per-CPU lock-free event ring (128B wire format unchanged)
+/* kpm-monitor v7.0.0 — per-CPU lock-free elastic chunk ring + kthread stream drain (128B wire format unchanged)
  *
  * References: Linux ftrace lockless ring buffer design (producer/consumer mode),
  * BPF_MAP_TYPE_RINGBUF reserve/submit, KernelTrace kernel/src/ring.c + kapi.c,
@@ -24,7 +24,10 @@ typedef unsigned char  bw_u8_t;
 #define BW_MAX_CPUS     32u
 #define BW_MIN_PER_CPU  256u
 #define BW_MAX_PER_CPU  2048u
-#define BW_PER_CPU_DEFAULT 2048u  /* v6.0.16: 8T 8 CPU 约 2.2MB vzalloc；保留 drop-new 兜底 */
+#define BW_PER_CPU_DEFAULT 2048u
+#define BW_CHUNK_SLOTS  1024u          /* v7.0: 弹性 chunk 池，每块 1024*132B = 132KB */
+#define BW_CHUNKS_PER_CPU 64u          /* 每 CPU 最多 64 块 = 8MB；8T 8CPU 上限 64MB */
+#define BW_INIT_CHUNKS_PER_CPU 4u      /* init 预分配 4 块/CPU = 4MB */
 #define BW_DEDUP_SLOTS  64
 
 #define BW_ARM_MAX_COMMIT 1000000u
@@ -65,6 +68,9 @@ extern long bw_hook_copy_to_user(void *dst, const void *src, bw_ulong_t len);
 /* ring lifecycle / control */
 void bw_ring_init(void);
 void bw_ring_shutdown(void);
+void bw_stream_set(int on);
+int  bw_stream_on(void);
+bw_ulong_t bw_stream_bytes(void);
 void bw_ring_reset(void);
 int  bw_evt_put(bw_u16_t type, const char *data, int len, bw_u16_t stage);
 bw_ulong_t bw_ring_drain(char *ubuf, bw_ulong_t count, int peek, bw_ulong_t *drops_out);
