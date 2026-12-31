@@ -21,6 +21,7 @@
 #include <ksyms.h>
 #include <linux/printk.h>
 #include <linux/string.h>
+#include <asm/current.h>
 
 #include <bw_ring.h>
 #include <bw_filter.h>
@@ -64,6 +65,9 @@ static int (*g_kthread_stop_p)(struct task_struct *) = 0;
 static int (*g_kthread_should_stop_p)(void) = 0;
 static int (*g_wake_up_process_p)(struct task_struct *) = 0;
 static unsigned int (*g_msleep_interruptible_p)(unsigned int) = 0;
+static const void *(*g_override_creds_p)(const void *) = 0;
+static void (*g_revert_creds_p)(const void *) = 0;
+static const void *g_writer_cred = 0;
 
 static struct bw_ring_hdr *g_hdr;
 static struct bw_slot **g_chunks;        /* [nr_cpus * BW_CHUNKS_PER_CPU] */
@@ -139,6 +143,31 @@ static void *resolve_vzalloc(void) {
     void *p = (void *)kallsyms_lookup_name("vzalloc");
     if (!p) p = (void *)kallsyms_lookup_name("vzalloc_noprof");
     return p;
+}
+
+/* Kernel threads carry u:r:kernel:s0 and are denied SELinux write to
+ * /data/local/tmp (kernel_write returns -EACCES). Capture the kpatch process's
+ * root cred in init (process context) and temporarily override it during writes.
+ * Scan current->cred by struct cred signature instead of hardcoding an offset:
+ *   usage(u32)@0 >= 1, uid@4==0, euid@20==0, security(ptr)@104 in kernel range.
+ */
+static const void *find_root_cred(void) {
+    bw_ulong_t task = (bw_ulong_t)get_current();
+    if (!task) return 0;
+    for (bw_ulong_t off = 0; off < 16384; off += 8) {
+        bw_ulong_t q = 0;
+        __builtin_memcpy(&q, (const void *)(task + off), sizeof(q));
+        if (q < 0xffff000000000000UL) continue;
+        bw_u32_t usage = *(const bw_u32_t *)(q + 0);
+        bw_u32_t uid = *(const bw_u32_t *)(q + 4);
+        bw_u32_t euid = *(const bw_u32_t *)(q + 20);
+        bw_ulong_t sec = *(const bw_ulong_t *)(q + 104);
+        if (usage >= 1 && usage < 1000000 && uid == 0 && euid == 0 &&
+            sec >= 0xffff000000000000UL) {
+            return (const void *)q;
+        }
+    }
+    return 0;
 }
 
 static void *chunk_zalloc(void) {
@@ -226,6 +255,9 @@ void bw_ring_init(void) {
     g_kthread_should_stop_p = (void *)kallsyms_lookup_name("kthread_should_stop");
     g_wake_up_process_p = (void *)kallsyms_lookup_name("wake_up_process");
     g_msleep_interruptible_p = (void *)kallsyms_lookup_name("msleep_interruptible");
+    g_override_creds_p = (void *)kallsyms_lookup_name("override_creds");
+    g_revert_creds_p = (void *)kallsyms_lookup_name("revert_creds");
+    g_writer_cred = find_root_cred();
 
     g_nr_cpus = nr;
     g_per_cpu = BW_CHUNK_SLOTS;
@@ -266,8 +298,9 @@ void bw_ring_init(void) {
             else break;
         }
     }
-    pr_info("[KPMMON] ring elastic cpus=%u chunk=%u max_chunks=%u pool=%u dynamic=%d",
-            g_nr_cpus, BW_CHUNK_SLOTS, BW_CHUNKS_PER_CPU, (unsigned)g_pool_top, g_dynamic);
+    pr_info("[KPMMON] ring elastic cpus=%u chunk=%u max_chunks=%u pool=%u dynamic=%d cred=%d",
+            g_nr_cpus, BW_CHUNK_SLOTS, BW_CHUNKS_PER_CPU, (unsigned)g_pool_top, g_dynamic,
+            g_writer_cred ? 1 : 0);
 
     if (g_filp_open_p) {
         g_stream_file = g_filp_open_p(BW_STREAM_PATH, BW_STREAM_FLAGS, 0600u);
@@ -365,8 +398,11 @@ static int bw_daemon_fn(void *unused) {
             g_stream_file && g_kernel_write_p && !__atomic_load_n(&ring_off, __ATOMIC_ACQUIRE)) {
             bw_ulong_t n = bw_drain_common(g_bounce, BW_MAX_DRAIN_EVT, 0, 0);
             if (n) {
-                long ret = g_kernel_write_p(g_stream_file, g_bounce,
-                                            (bw_ulong_t)n * BW_EVT_SZ, &g_stream_pos);
+                long ret;
+                if (g_writer_cred && g_override_creds_p) g_override_creds_p(g_writer_cred);
+                ret = g_kernel_write_p(g_stream_file, g_bounce,
+                                       (bw_ulong_t)n * BW_EVT_SZ, &g_stream_pos);
+                if (g_writer_cred && g_revert_creds_p) g_revert_creds_p(0);
                 if (ret > 0) __atomic_add_fetch(&g_stream_bytes, (bw_ulong_t)ret, __ATOMIC_RELAXED);
                 else pr_info("[KPMMON] stream write err=%ld", ret);
                 continue;   /* drain more without sleeping */

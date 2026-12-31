@@ -206,6 +206,8 @@ class BTF:
         if sm:
             members = (self.structs if sm.group(1) == "struct" else self.unions).get(sm.group(2), [])
             sizes = [self._member_size(n, t, depth + 1) for n, t in members]
+            if not sizes:
+                return 0
             return max(sizes) if sm.group(1) == "union" else sum(sizes)
         # atomic_t / refcount_t / etc. -> 4
         if ctype in ("atomic_t", "atomic_long_t", "refcount_t", "kref"):
