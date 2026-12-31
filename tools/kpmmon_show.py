@@ -158,7 +158,7 @@ def decode_value(typ, d):
         rwx = " <<<RWX" if (prot & 4) and (prot & 2) else ""
         return f"addr=0x{addr:x} len=0x{ln:x} prot=0x{prot:x}({pn}){rwx}"
     if typ == 46:  # MMAP(v7.0.2): addr,len,prot,flags,fd,off
-        addr, ln, prot, flags, fd, off = struct.unpack_from("<QQQQqq", d)
+        addr, ln, prot, flags, fd, off = struct.unpack_from("<QQQQqQ", d)
         pn = {0:"PROT_NONE",1:"R",2:"W",3:"RW",4:"X",5:"RX",6:"WX",7:"RWX"}.get(prot, str(prot))
         return (f"addr=0x{addr:x} len=0x{ln:x} prot=0x{prot:x}({pn}) "
                 f"flags=0x{flags:x} fd={fd} off=0x{off & 0xffffffffffffffff:x}")

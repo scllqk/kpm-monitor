@@ -140,7 +140,7 @@ v6.0.16 真机 dump 实测：`AF_INET(BTF) 127.0.0.1:9`、`SOCK_STREAM|SOCK_CLOE
 
 ## 版本
 
-当前 **v7.0.2**（2026-12-31）：65536 槽/CPU 连续大环（8T 8CPU ~68MB）、hook 零锁零自旋、用户态 dump；真机 `panic_on_oops=1` 下洪泛 1,000,000 事件 `drops=0` 无重启，卸载 rc=0。内核模块不再起 kthread（v7.0.0 的 chunk 池 + kthread 方案在本 KP 构建上实测硬重启，详见 CHANGELOG）。v7.0.2 加 10 个反调试 syscall 钩子（mprotect/mmap/ioctl/fcntl/bind/getsockopt/accept4/sigprocmask/wait4/process_vm_readv）与可选 `ctl0 fdpath=1`（fget+d_path 反查 fd 路径）。v6.0.16 历史验收：8T/Mystic 4.19 真机全功能测试 81/81 PASS（加载/卸载、事件覆盖、
+当前 **v7.0.2**（2026-12-31）：65536 槽/CPU 连续大环（8T 8CPU ~68MB）、hook 零锁零自旋、用户态 dump；真机 `panic_on_oops=1` 下洪泛 1,000,000 事件 `drops=0` 无重启，卸载 rc=0。内核模块不再起 kthread（v7.0.0 的 chunk 池 + kthread 方案在本 KP 构建上实测硬重启，详见 CHANGELOG）。v7.0.2 加 10 个反调试 syscall 钩子（mprotect/mmap/ioctl/fcntl/bind/getsockopt/accept4/sigprocmask/wait4/process_vm_readv，40/40 钩子真机解析成功）与可选 `ctl0 fdpath=1`（fget+d_path 反查 fd 路径，真机 298 次命中、0 miss，能把模块加载前打开的 fd 解出真实路径）；79,864 事件 `drops=0`，无重启。v6.0.16 历史验收：8T/Mystic 4.19 真机全功能测试 81/81 PASS（加载/卸载、事件覆盖、
 过滤/stage、peek/dump、freeze、单核/多核洪泛 drop-new 与 seq 严格排序、真实 App STACK 7 帧、
 解码器与 kpmmon.py）。修掉 v6.0.5–6.0.14 的加载 usercopy 参数序、卸载 NULL 解引用、
 prctl cap 位置、drops 计数、personality 符号、drain seq 倒序问题；v6.0.16 过滤 bionic
