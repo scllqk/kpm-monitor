@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/syscall.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <stdio.h>
 
@@ -25,8 +26,15 @@ int main(void) {
     long long t1 = now_ns();
     for (int i = 0; i < N; i++) { long r = syscall(SYS_getpid); (void)r; }
     long long t2 = now_ns();
+    long long t3 = now_ns();
+    for (int i = 0; i < N; i++) { int r = fcntl(fd, F_GETFL); (void)r; }
+    long long t4 = now_ns();
+    for (int i = 0; i < N; i++) { int r = ioctl(fd, 0x5401, 0); (void)r; }
+    long long t5 = now_ns();
     close(fd);
     printf("read8  %d ops: %.1f ns/op\n", N, (double)(t1 - t0) / N);
     printf("getpid %d ops: %.1f ns/op\n", N, (double)(t2 - t1) / N);
+    printf("fcntl  %d ops: %.1f ns/op\n", N, (double)(t4 - t3) / N);
+    printf("ioctl  %d ops: %.1f ns/op\n", N, (double)(t5 - t4) / N);
     return 0;
 }

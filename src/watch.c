@@ -1085,7 +1085,6 @@ static void caller_evt(int tag, const char *path, void *f, int nr) {
 }
 static void on_openat(hook_fargs4_t *a, void *ud) {
     (void)ud;
-    { static int once = 0; if (!once) { once = 1; pr_info("[KPMMON] diag native flags=%lx", *(volatile unsigned long *)current); } }
     dbg_openat++;
     a->local.data1 = 0;
     char b[96];
@@ -1911,7 +1910,6 @@ static void on_getpeername(hook_fargs3_t *a, void *ud) {
 /* v7.0.9: 旧 AArch32 open(path, flags, mode)（3 参，无 dirfd）→ 复用 OPENAT 事件与 after 登记 */
 static void on_c_open(hook_fargs3_t *a, void *ud) {
     (void)ud;
-    { static int once2 = 0; if (!once2) { once2 = 1; pr_info("[KPMMON] diag compat flags=%lx", *(volatile unsigned long *)current); } }
     if (!__atomic_load_n(&compat_on, __ATOMIC_RELAXED)) return;
     dbg_openat++;
     a->local.data1 = 0;
