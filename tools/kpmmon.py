@@ -20,6 +20,7 @@
   fullpid PID                只采该 pid（0=全部）
   fullcap BYTES              每 fd 字节上限（1024..4194304，0=默认 256KB）
   compat 0|1                  ctl0 compat=0|1 32 位 compat 钩子事件开关
+  extra 0|1                   ctl0 extra=0|1 解钩/重挂 EXTRA 类 syscall 钩子（降开销）
   su 自动检测: adb shell 非 root 时自动用 su -c（--no-su 关闭）
   decode <args...>            透传给同目录 kpmmon_show.py
   diff <before> <after>       比较两个 dump 的检测项与 KILL 是否消失
@@ -201,6 +202,9 @@ def cmd_freeze(a):
 def cmd_compat(a):
     return cmd_simple_ctl(a, f"compat={a.value}")
 
+def cmd_extra(a):
+    return cmd_simple_ctl(a, f"extra={a.value}")
+
 def _seq_stats(buf):
     """从 128B 事件流里取 seq：返回 (n, min_seq, max_seq, gap)；空块返回 None。"""
     if len(buf) < 128:
@@ -329,6 +333,10 @@ def build_parser():
     pc = sub.add_parser("compat", help="ctl0 compat=0|1 32 位 compat 钩子事件")
     pc.add_argument("value", choices=("0", "1"))
     pc.set_defaults(func=cmd_compat)
+
+    pe = sub.add_parser("extra", help="ctl0 extra=0|1 解钩/重挂 EXTRA 类 syscall 钩子")
+    pe.add_argument("value", choices=("0", "1"))
+    pe.set_defaults(func=cmd_extra)
 
     pw = sub.add_parser("watch", help="持续增量 dump + 实时解码")
     pw.add_argument("--interval", type=float, default=1.0)

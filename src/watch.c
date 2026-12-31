@@ -748,7 +748,7 @@ static bw_u16_t stage_of(u16_t type) {
     if (type >= 32 && type <= 34) return BW_STAGE_EXTRA;       /* SIGACTION/SIGALTSTACK/SCHEDAFF */
     if (type == 37 || type == 38 || type == 39) return BW_STAGE_EXTRA; /* PRCTL/PERSON/KCMP */
     if (type >= 45 && type <= 54) return BW_STAGE_EXTRA;             /* v7.0.2 Phase 2 */
-    if (type >= 55 && type <= 66) return BW_STAGE_EXTRA;             /* v7.0.4/7.0.4 内容流+数据面 */
+    if (type >= 55 && type <= 67) return BW_STAGE_EXTRA;             /* v7.0.3/7.0.4 内容流+数据面+FULL_META */
     if (type == 6 || type == 7 || type == 8 || type == 19 || type == 20 ||
         type == 21 || type == 17 || type == 31 || type == 42 || type == 29 || type == 16)
         return BW_STAGE_PROC;                                  /* 网络/进程/PTRACE/GETDENTS/CLOSE */
@@ -1785,7 +1785,7 @@ static void on_sigqueueinfo(hook_fargs3_t *a, void *ud) { (void)ud; sig_evt(BW_S
 static void on_tgsigqueueinfo(hook_fargs4_t *a, void *ud) { (void)ud; sig_evt(BW_TGSIGQUEUE, (long)sysarg(a, 0), (long)sysarg(a, 1), sysarg(a, 2), kill_regs(a, NR_TGSIGQUEUEINFO)); }
 
 /* ---------- 安装/卸载/控制 ---------- */
-struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; int optional; int nr; };
+struct hook_ent { const char *sym; int nargs; void *before; void *after; void *addr; int active; int fp_nr; int optional; int nr; int extra; };
 /* v7.0.4 Phase 2: 纯参数事件，不读用户 buffer，固定 88B 载荷 (u64 槽位) */
 static void emit_u64s(u16_t type, const ulong_t *v, int n) {
     char d[PAYLOAD];
@@ -2042,54 +2042,54 @@ static struct hook_ent ents[] = {
     {"sys_exit_group", 1, on_exit_group, 0, 0, 0, 0, 0, 94},
     {"sys_rt_sigqueueinfo", 3, on_sigqueueinfo, 0, 0, 0, 0, 0, 138},
     {"sys_rt_tgsigqueueinfo", 4, on_tgsigqueueinfo, 0, 0, 0, 0, 0, 240},
-    {"sys_rt_sigaction", 4, on_sigaction, 0, 0, 0, 0, 0, 134},
-    {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0, 0, 0, 132},
-    {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0, 0, 0, 123},
+    {"sys_rt_sigaction", 4, on_sigaction, 0, 0, 0, 0, 0, 134, 1},
+    {"sys_sigaltstack", 2, on_sigaltstack, 0, 0, 0, 0, 0, 132, 1},
+    {"sys_sched_getaffinity", 3, on_schedaff, 0, 0, 0, 0, 0, 123, 1},
     {"sys_pread64", 4, on_pread, on_pread_after, 0, 0, 0, 0, 67},
-    {"sys_prctl", 5, on_prctl, 0, 0, 0, 0, 0, 167},
-    {"sys_personality", 1, on_personality, 0, 0, 0, 0, 0, 92},
+    {"sys_prctl", 5, on_prctl, 0, 0, 0, 0, 0, 167, 1},
+    {"sys_personality", 1, on_personality, 0, 0, 0, 0, 0, 92, 1},
     {"sys_mincore", 3, on_mincore, 0, 0, 0, 232, 0, 232},
     {"sys_pidfd_send_signal", 4, on_pidfd_send_signal, 0, 0, 0, 424, 0, 424},
     {"sys_openat2", 6, on_openat, 0, 0, 0, 437, 1, 437},
-    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272, 0, 272},
-    {"sys_mprotect", 3, on_mprotect, 0, 0, 0, 226, 0, 226},
-    {"sys_mmap", 6, on_mmap, 0, 0, 0, 222, 0, 222},
-    {"sys_ioctl", 3, on_ioctl, 0, 0, 0, 29, 0, 29},
-    {"sys_fcntl", 3, on_fcntl, 0, 0, 0, 25, 0, 25},
-    {"sys_bind", 3, on_bind, 0, 0, 0, 200, 0, 200},
-    {"sys_getsockopt", 5, on_getsockopt, 0, 0, 0, 209, 0, 209},
-    {"sys_accept4", 4, on_accept4, 0, 0, 0, 242, 0, 242},
-    {"sys_rt_sigprocmask", 4, on_sigprocmask, 0, 0, 0, 135, 0, 135},
-    {"sys_wait4", 4, on_wait4, 0, 0, 0, 260, 0, 260},
-    {"sys_process_vm_readv", 6, on_procvmread, 0, 0, 0, 270, 0, 270},
-    {"sys_sendmsg", 3, on_sendmsg, 0, 0, 0, 211, 0, 211},
-    {"sys_recvfrom", 6, on_recvfrom, 0, 0, 0, 207, 0, 207},
-    {"sys_recvmsg", 3, on_recvmsg, 0, 0, 0, 212, 0, 212},
-    {"sys_readv", 3, on_readv, 0, 0, 0, 65, 0, 65},
-    {"sys_preadv", 4, on_preadv, 0, 0, 0, 69, 0, 69},
-    {"sys_preadv2", 5, on_preadv2, 0, 0, 0, 286, 0, 286},
-    {"sys_sendfile", 4, on_sendfile, 0, 0, 0, 71, 0, 71},
-    {"sys_splice", 6, on_splice, 0, 0, 0, 76, 0, 76},
-    {"sys_copy_file_range", 6, on_copy_file_range, 0, 0, 0, 285, 0, 285},
-    {"sys_getsockname", 3, on_getsockname, 0, 0, 0, 204, 0, 204},
-    {"sys_getpeername", 3, on_getpeername, 0, 0, 0, 205, 0, 205},
+    {"sys_kcmp", 5, on_kcmp, 0, 0, 0, 272, 0, 272, 1},
+    {"sys_mprotect", 3, on_mprotect, 0, 0, 0, 226, 0, 226, 1},
+    {"sys_mmap", 6, on_mmap, 0, 0, 0, 222, 0, 222, 1},
+    {"sys_ioctl", 3, on_ioctl, 0, 0, 0, 29, 0, 29, 1},
+    {"sys_fcntl", 3, on_fcntl, 0, 0, 0, 25, 0, 25, 1},
+    {"sys_bind", 3, on_bind, 0, 0, 0, 200, 0, 200, 1},
+    {"sys_getsockopt", 5, on_getsockopt, 0, 0, 0, 209, 0, 209, 1},
+    {"sys_accept4", 4, on_accept4, 0, 0, 0, 242, 0, 242, 1},
+    {"sys_rt_sigprocmask", 4, on_sigprocmask, 0, 0, 0, 135, 0, 135, 1},
+    {"sys_wait4", 4, on_wait4, 0, 0, 0, 260, 0, 260, 1},
+    {"sys_process_vm_readv", 6, on_procvmread, 0, 0, 0, 270, 0, 270, 1},
+    {"sys_sendmsg", 3, on_sendmsg, 0, 0, 0, 211, 0, 211, 1},
+    {"sys_recvfrom", 6, on_recvfrom, 0, 0, 0, 207, 0, 207, 1},
+    {"sys_recvmsg", 3, on_recvmsg, 0, 0, 0, 212, 0, 212, 1},
+    {"sys_readv", 3, on_readv, 0, 0, 0, 65, 0, 65, 1},
+    {"sys_preadv", 4, on_preadv, 0, 0, 0, 69, 0, 69, 1},
+    {"sys_preadv2", 5, on_preadv2, 0, 0, 0, 286, 0, 286, 1},
+    {"sys_sendfile", 4, on_sendfile, 0, 0, 0, 71, 0, 71, 1},
+    {"sys_splice", 6, on_splice, 0, 0, 0, 76, 0, 76, 1},
+    {"sys_copy_file_range", 6, on_copy_file_range, 0, 0, 0, 285, 0, 285, 1},
+    {"sys_getsockname", 3, on_getsockname, 0, 0, 0, 204, 0, 204, 1},
+    {"sys_getpeername", 3, on_getpeername, 0, 0, 0, 205, 0, 205, 1},
     /* v7.0.7 P2: 32 位 compat 专用包装（optional，缺失则跳过） */
     {"__arm64_compat_sys_openat", 4, on_c_openat, on_c_openat_after, 0, 0, 0, 1, 56},
     {"__arm64_compat_sys_open", 3, on_c_open, on_c_openat_after, 0, 0, 0, 1, 5},
     {"__arm64_compat_sys_getdents", 3, on_c_getdents, on_c_getdents_after, 0, 0, 0, 1, 141},
     {"__arm64_compat_sys_execve", 3, on_c_execve, 0, 0, 0, 0, 1, 221},
-    {"__arm64_compat_sys_fcntl", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25},
-    {"__arm64_compat_sys_fcntl64", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25},
-    {"__arm64_compat_sys_ioctl", 3, on_c_ioctl, 0, 0, 0, 0, 1, 29},
-    {"__arm64_compat_sys_getsockopt", 5, on_c_getsockopt, 0, 0, 0, 0, 1, 209},
-    {"__arm64_compat_sys_readv", 3, on_c_readv, 0, 0, 0, 0, 1, 65},
-    {"__arm64_compat_sys_preadv", 4, on_c_preadv, 0, 0, 0, 0, 1, 69},
-    {"__arm64_compat_sys_preadv2", 5, on_c_preadv2, 0, 0, 0, 0, 1, 286},
-    {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 0, 1, 270},
-    {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117},
+    {"__arm64_compat_sys_fcntl", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25, 1},
+    {"__arm64_compat_sys_fcntl64", 3, on_c_fcntl, 0, 0, 0, 0, 1, 25, 1},
+    {"__arm64_compat_sys_ioctl", 3, on_c_ioctl, 0, 0, 0, 0, 1, 29, 1},
+    {"__arm64_compat_sys_getsockopt", 5, on_c_getsockopt, 0, 0, 0, 0, 1, 209, 1},
+    {"__arm64_compat_sys_readv", 3, on_c_readv, 0, 0, 0, 0, 1, 65, 1},
+    {"__arm64_compat_sys_preadv", 4, on_c_preadv, 0, 0, 0, 0, 1, 69, 1},
+    {"__arm64_compat_sys_preadv2", 5, on_c_preadv2, 0, 0, 0, 0, 1, 286, 1},
+    {"__arm64_compat_sys_process_vm_readv", 6, on_c_procvmread, 0, 0, 0, 0, 1, 270, 1},
+    {"__arm64_compat_sys_ptrace", 4, on_c_ptrace, on_c_ptrace_after, 0, 0, 0, 1, 117, 1},
     {"__arm64_compat_sys_newfstatat", 4, on_c_fstatat, on_c_path_ret_after, 0, 0, 0, 1, 79},
-    {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222},
-    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_c_pread64_after, 0, 0, 0, 1, 67},
+    {"__arm64_compat_sys_aarch32_mmap2", 6, on_c_mmap, 0, 0, 0, 0, 1, 222, 1},
+    {"__arm64_compat_sys_aarch32_pread64", 5, on_c_pread64, on_c_pread64_after, 0, 0, 0, 1, 67, 1},
 };
 #define ENT_N (sizeof(ents)/sizeof(ents[0]))
 
@@ -2120,6 +2120,48 @@ static int arg_eq(const char *a, const char *prefix, int plen) {
     return 1;
 }
 
+static int extra_hooks_on = 1;
+static int extra_hooks_active(void) {
+    int n = 0;
+    for (int i = 0; i < (int)ENT_N; i++) if (ents[i].extra && ents[i].active) n++;
+    return n;
+}
+/* v7.0.9: ctl0 extra=0 解钩 EXTRA 类 syscall 钩子（降低这些 syscall 开销），extra=1 重新挂钩。
+ * 只动 EXTRA 组；CORE/PROC 组始终在线。 */
+static int set_extra_hooks(int on, char *out, int outlen) {
+    int changed = 0, hired = 0;
+    on = on ? 1 : 0;
+    if (extra_hooks_on == on) {
+        if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
+        return 0;
+    }
+    for (int i = 0; i < (int)ENT_N; i++) {
+        if (!ents[i].extra || !ents[i].addr) continue;
+        if (on) {
+            if (ents[i].active) continue;
+            hook_err_t err;
+            if (!regs_mode && ents[i].fp_nr)
+                err = hook_syscalln(ents[i].fp_nr, ents[i].nargs, ents[i].before, ents[i].after, 0);
+            else {
+                int argno = regs_mode ? 1 : ents[i].nargs;
+                err = hook_wrap(ents[i].addr, argno, ents[i].before, ents[i].after, 0);
+            }
+            if (!err) { ents[i].active = 1; hired++; }
+            else pr_info("[KPMMON] rehook fail %s err=%d", ents[i].sym, (int)err);
+        } else {
+            if (!ents[i].active) continue;
+            if (!regs_mode && ents[i].fp_nr)
+                unhook_syscalln(ents[i].fp_nr, ents[i].before, ents[i].after);
+            else
+                unhook(ents[i].addr);
+            ents[i].active = 0; changed++;
+        }
+    }
+    extra_hooks_on = on;
+    pr_info("[KPMMON] extra=%d unhooked=%d rehooked=%d", on, changed, hired);
+    if (out && outlen > 4) { out[0]='o'; out[1]='k'; out[2]=0; }
+    return 0;
+}
 void bbw_ctl(const char *args, char *out, int outlen) {
     if (args && *args) {
         if (arg_eq(args, "comm=", 5) || arg_eq(args, "pid=", 4) ||
@@ -2155,6 +2197,8 @@ void bbw_ctl(const char *args, char *out, int outlen) {
             pr_info("[KPMMON] full=%d (full content stream type 55, path='%s' pid=%u cap=%u)",
                     on, full_path_sub, __atomic_load_n(&full_pid, __ATOMIC_RELAXED),
                     __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED));
+        } else if (arg_eq(args, "extra=", 6)) {
+            set_extra_hooks(args[6] == '1', out, outlen);
         } else if (arg_eq(args, "compat=", 7)) {
             const char *v = args + 7;
             int on = (v[0] == '1');
@@ -2233,7 +2277,7 @@ do_status:
             }
             drop_cpu_buf[k] = 0;
         }
-        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu readfull=%lu/%lu fullcfg=%d/%u/%u/%s ffds=%u compat=%d/%d fmeta=%lu drop_cpu=%s",
+        pr_info("[KPMMON] fuse tripped=%d commit=%u/%u raw=%u/%u fusedrop=%lu prio_drop=%lu drop_cls=%lu/%lu/%lu/%lu/%lu/%lu/%lu diag openat=%lu copyfail=%lu magic=%lu fdreg=%lu evict=%lu readhit=%lu pread=%lu/%lu cap_caller=%u cap_pathret=%u cap_stack=%u prctl_skip=%lu fdpath=%lu/%lu readfull=%lu/%lu fullcfg=%d/%u/%u/%s ffds=%u compat=%d/%d fmeta=%lu extra=%d/%d drop_cpu=%s",
                 bw_fuse_tripped(), bw_fuse_commit(), BW_ARM_MAX_COMMIT,
                 bw_fuse_events(), BW_ARM_MAX_RAW, bw_fuse_drop(), bw_prio_drop(),
                 bw_drop_class(0), bw_drop_class(1), bw_drop_class(2), bw_drop_class(3),
@@ -2251,7 +2295,7 @@ do_status:
                 __atomic_load_n(&full_cap_bytes, __ATOMIC_RELAXED),
                 full_path_sub,
                 full_active_fds(), __atomic_load_n(&compat_on, __ATOMIC_RELAXED), compat_hooked,
-                hstream_meta_emitted, drop_cpu_buf);
+                hstream_meta_emitted, extra_hooks_on, extra_hooks_active(), drop_cpu_buf);
         {
             ulong_t sr_total = 0, sr_top = 0;
             u32_t top_pid = 0, top_fd = 0;

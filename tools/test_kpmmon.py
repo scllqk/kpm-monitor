@@ -428,7 +428,8 @@ def main():
                              (["selftest"], "ctl0 kpm-monitor selftest"),
                              (["freeze", "1"], "ctl0 kpm-monitor freeze_on_kill=1"),
                              (["freeze", "0"], "ctl0 kpm-monitor freeze_on_kill=0"),
-                             (["compat", "1"], "ctl0 kpm-monitor compat=1")):
+                             (["compat", "1"], "ctl0 kpm-monitor compat=1"),
+                             (["extra", "0"], "ctl0 kpm-monitor extra=0")):
             open(log, "w").close()
             rc, _, _ = run(HOST, "--adb", stub, "-s", "fakeserial", *args, env=env)
             check(rc == 0 and needle in open(log).read(),
